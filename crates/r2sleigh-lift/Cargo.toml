@@ -34,3 +34,7 @@ m6502 = ["sleigh-config/sla-6502", "sleigh-config/sla-65c02"]
 
 [lints]
 workspace = true
+
+[[example]]
+name = "win32_census"
+required-features = ["x86"]
