@@ -25,6 +25,8 @@ sleigh-compiler = { version = "2.0" }
 [features]
 # One per vendored `.slaspec` (`x86-64.slaspec` is `sla-x86-64`); r2sleigh-lift's
 # features choose which are compiled and embedded (vendor/README.md).
+sla-6502 = []
+sla-65c02 = []
 sla-AARCH64 = []
 sla-AARCH64BE = []
 sla-AARCH64_AppleSilicon = []

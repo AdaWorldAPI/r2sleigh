@@ -30,7 +30,8 @@ x86 = ["decompile", "r2sleigh-lift/x86"]
 arm = ["decompile", "r2sleigh-lift/arm"]
 mips = ["decompile", "r2sleigh-lift/mips"]
 riscv = ["decompile", "r2sleigh-lift/riscv"]
-all-archs = ["x86", "arm", "mips", "riscv", "decompile"]
+m6502 = ["decompile", "r2sleigh-lift/m6502"]
+all-archs = ["x86", "arm", "mips", "riscv", "m6502", "decompile"]
 
 [dependencies.sleigh-config]
 workspace = true
