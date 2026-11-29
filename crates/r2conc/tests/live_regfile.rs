@@ -56,14 +56,6 @@ struct Snapshot {
     zp_high: u8,
 }
 
-impl Snapshot {
-    /// Everything except the overflow flag: Ghidra's 6502 `ADC` writes `V := C`, a spec defect.
-    /// See doc/adr-r2conc.md, "A Ghidra 6502 spec defect"; the exclusion is pinned two-sided.
-    fn without_v(self) -> Snapshot {
-        Snapshot { v: false, ..self }
-    }
-}
-
 /// Initial machine state, applied identically to both sides.
 #[derive(Clone, Default)]
 struct Init {
@@ -234,15 +226,15 @@ fn multiply_init(multiplier: u8, multiplicand: u8) -> Init {
 
 // ── the falsifiers ───────────────────────────────────────────────────────
 
-/// The headline: Ghidra's lift run by `r2conc` and the isolated oracle agree on state.
-/// `V` is excluded and accounted for separately; see [`Snapshot::without_v`].
+/// The headline: Ghidra's lift run by `r2conc` and the isolated oracle agree on all state, `V`
+/// included now that the vendored `ADC` is fixed (doc/adr-r2conc.md, "A Ghidra 6502 spec defect").
 #[test]
 fn the_lifted_routine_matches_the_independent_oracle() {
     for (m, n) in PAIRS {
         let init = multiply_init(m, n);
         let a = run_r2il(MULTIPLY, ORIGIN, HALT, &init).unwrap();
         let b = run_oracle(MULTIPLY, ORIGIN, HALT, &init).unwrap();
-        assert_eq!(a.without_v(), b.without_v(), "divergence on {m} x {n}");
+        assert_eq!(a, b, "divergence on {m} x {n}");
     }
 }
 
@@ -257,40 +249,6 @@ const PAIRS: [(u8, u8); 7] = [
     (200, 0),
     (13, 27),
 ];
-
-/// `ADC` still writes `V`, so the Ghidra defect shows in the routine's residual flags; two-sided.
-/// See doc/adr-r2conc.md, "A Ghidra 6502 spec defect".
-#[test]
-fn the_ghidra_adc_defect_is_observable_in_the_routines_residual_v_flag() {
-    let (mut diverged, mut agreed) = (Vec::new(), Vec::new());
-    for (m, n) in PAIRS {
-        let init = multiply_init(m, n);
-        let a = run_r2il(MULTIPLY, ORIGIN, HALT, &init).unwrap();
-        let b = run_oracle(MULTIPLY, ORIGIN, HALT, &init).unwrap();
-        // Whatever V does, the actual product must still agree.
-        assert_eq!(
-            (a.zp_high, a.zp_low),
-            (b.zp_high, b.zp_low),
-            "the product itself must never depend on V"
-        );
-        if a.v == b.v {
-            &mut agreed
-        } else {
-            &mut diverged
-        }
-        .push((m, n));
-    }
-    assert!(
-        !diverged.is_empty(),
-        "V never diverged — then excluding it from the headline comparison hides nothing \
-         and the exclusion should be removed"
-    );
-    assert!(
-        !agreed.is_empty(),
-        "V diverged on every pair — that is a broader claim than 'Ghidra assigns V := C' \
-         and needs re-measuring before it is believed"
-    );
-}
 
 /// The third witness: arithmetic. The `> 255` pairs are load-bearing, since an executor that drops
 /// the high byte passes `7 x 13` and fails here.
@@ -312,17 +270,16 @@ fn multiply_matches_arithmetic_truth_not_merely_the_other_side() {
     );
 }
 
-/// The can-it-fire half: Ghidra's `ADC` ignores carry-in and sets `V := C`; the sides MUST differ.
+/// `ADC` with a carry-in and with a signed overflow: the cases the unfixed spec got wrong.
 /// See doc/adr-r2conc.md, "A Ghidra 6502 spec defect".
 #[test]
-fn the_probe_detects_the_ghidra_adc_divergence() {
+fn the_lifted_adc_matches_the_6502_on_carry_in_and_overflow() {
     // `CLC; ADC $F1; NOP` — a two-instruction body so we can drive the
     // carry-in ourselves, then halt.
     let adc_only: &[u8] = &[0x65, 0xF1, 0xEA];
     let halt = ORIGIN + 2;
 
-    // Case 1, carry-out: A=0xFF, M=0x00, C_in=1. A real 6502 gives A=0x00, C=1; Ghidra gives C=0.
-    // See doc/adr-r2conc.md, "Test notes (`tests/live_regfile.rs`)".
+    // Case 1, carry-out: A=0xFF, M=0x00, C_in=1 gives A=0x00, C=1.
     let init = Init {
         a: 0xFF,
         carry: true,
@@ -331,15 +288,10 @@ fn the_probe_detects_the_ghidra_adc_divergence() {
     };
     let ghidra = run_r2il(adc_only, ORIGIN, halt, &init).unwrap();
     let real = run_oracle(adc_only, ORIGIN, halt, &init).unwrap();
-    assert_eq!(ghidra.a, real.a, "the accumulator itself still agrees");
     assert!(real.c, "a real 6502 carries out of 0xFF + 0 + 1");
-    assert!(
-        !ghidra.c,
-        "Ghidra's spec drops the carry-in from its carry-out"
-    );
-    assert_ne!(ghidra, real, "the harness must SEE this divergence");
+    assert_eq!(ghidra, real, "the lift drops no carry-in");
 
-    // Case 2, signed overflow: A=0x50, M=0x50, C_in=0. A real 6502 sets V=1; Ghidra gives V=0.
+    // Case 2, signed overflow: A=0x50, M=0x50, C_in=0 gives A=0xA0, V=1, C=0.
     let init = Init {
         a: 0x50,
         carry: false,
@@ -349,35 +301,11 @@ fn the_probe_detects_the_ghidra_adc_divergence() {
     let ghidra = run_r2il(adc_only, ORIGIN, halt, &init).unwrap();
     let real = run_oracle(adc_only, ORIGIN, halt, &init).unwrap();
     assert_eq!(ghidra.a, 0xA0, "the arithmetic result is not in dispute");
-    assert!(real.v, "a real 6502 sets V on 0x50 + 0x50");
-    assert!(!ghidra.v, "Ghidra's spec assigns V := C");
-    assert_ne!(ghidra, real, "the harness must SEE this divergence too");
-}
-
-/// The routine's COMPUTED RESULT is immune to the `ADC` defect: each `ADC` follows a `CLC`, and
-/// nothing reads `V`. Proven from the bytes; see doc/adr-r2conc.md, "A Ghidra 6502 spec defect".
-#[test]
-fn the_multiply_routines_computed_result_cannot_be_affected_by_the_adc_defect() {
-    let adc_at = MULTIPLY
-        .windows(2)
-        .position(|w| w == [0x65, 0xF1])
-        .expect("the routine must contain ADC $F1");
-    assert_eq!(
-        MULTIPLY[adc_at - 1],
-        0x18,
-        "every ADC in this routine must be immediately preceded by CLC"
-    );
-    assert_eq!(
-        MULTIPLY.iter().filter(|b| **b == 0x65).count(),
-        1,
-        "exactly one ADC, so the CLC check above covers all of them"
-    );
-    // ...and no instruction in the routine reads V (the 6502's only
-    // V-reading opcodes are BVC/BVS, 0x50/0x70).
     assert!(
-        !MULTIPLY.contains(&0x50) && !MULTIPLY.contains(&0x70),
-        "the routine must not branch on overflow"
+        real.v && !real.c,
+        "a real 6502 sets V and clears C on 0x50 + 0x50"
     );
+    assert_eq!(ghidra, real, "the lift computes V as signed overflow");
 }
 
 /// MEASURED: 6502 memory operands lift into `SpaceId::Ram`, the empirical half of the correction.

@@ -33,11 +33,13 @@ ADDRIX: (imm16,X) is X; imm16     { addr:2 = imm16 + zext(X); tmp:2 = *:2 addr; 
 {
     local op1 = ZIOP;
     local tmpC = C;
+    local sum:2 = zext(A) + zext(op1) + zext(tmpC);
+    local result:1 = sum:1;
 
-    C = carry(A, op1);
-    A = A + op1 + tmpC;
+    C = (sum > 0xff);
+    V = ((A ^ result) & (op1 ^ result) & 0x80) != 0;
+    A = result;
     resultFlags(A);
-    V = C;
 }
 
 :AND ZIOP                      is (cc=2 & aaa=1) ... & ZIOP

@@ -275,6 +275,11 @@ or copied between the two representations at any point.
 
 ## A Ghidra 6502 spec defect
 
+**Fixed.** The vendored `6502.slaspec` and `65c02.slaspec` now compute ADC's carry and overflow
+and SBC's carry as the CPU does (AdaWorldAPI/ghidra #1). The headline test compares `V` too,
+`the_lifted_adc_matches_the_6502_on_carry_in_and_overflow` asserts agreement, and the two
+defect-only tests are gone. The rest of this section records the defect as measured before.
+
 The lift of `ADC $F1` is, verbatim from the measurement:
 
 ```text

@@ -66,7 +66,8 @@ macro subtraction_flags1(register, operand, result) {
 	V = ( ((register & ~operand & ~result) | (complement_register & operand & result)) & 0b10000000 ) != 0;
 	N = (result s< 0);
 	Z = (result == 0);
-	C = ( ((complement_register & operand) | (operand & result) | (result & complement_register)) & 0b10000000 ) != 0;
+	# C is set when no borrow occurs.
+	C = ( ((complement_register & operand) | (operand & result) | (result & complement_register)) & 0b10000000 ) == 0;
 }
 
 
@@ -128,13 +129,14 @@ ADDRI:  (imm16)   is imm16    { tmp:2 = imm16; export *:2 tmp; }
 {
 	local op1 = OP1;
 	local tmpC = C;
-	
-	C = carry(A, op1);
-	
-	A = A + op1 + tmpC;
+	local sum:2 = zext(A) + zext(op1) + zext(tmpC);
+	local result:1 = sum:1;
+
+	C = (sum > 0xff);
+	V = ((A ^ result) & (op1 ^ result) & 0x80) != 0;
+	A = result;
 
 	resultFlags(A);
-	V = C;
 }
 
 :AND OP1     is (cc=1 & aaa=1) ... & OP1
