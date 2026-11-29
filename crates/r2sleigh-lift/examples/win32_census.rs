@@ -154,129 +154,72 @@ fn kind_of(op: &R2ILOp) -> &'static str {
     }
 }
 
-fn main() {
-    let path = std::env::args().nth(1).unwrap_or_else(|| {
-        eprintln!("usage: win32_census <path-to-pe.exe>");
-        std::process::exit(2);
-    });
-    let image = std::fs::read(&path).expect("read PE");
-    let pe = parse_pe(&image).expect("parse PE");
+/// The address ranges a call target is classified against.
+struct Ranges {
+    text: (u64, u64),
+    iat: (u64, u64),
+    has_iat: bool,
+}
 
-    let text = pe
-        .sections
-        .iter()
-        .find(|s| s.name == ".text")
-        .expect(".text section");
-
-    let text_lo = pe.image_base + text.va as u64;
-    let text_hi = text_lo + text.vsize as u64;
-    let iat_lo = pe.image_base + pe.iat.0 as u64;
-    let iat_hi = iat_lo + pe.iat.1 as u64;
-
-    println!("== image ==");
-    println!("  file            {path}");
-    println!("  image_base      {:#x}", pe.image_base);
-    println!(
-        "  entry           {:#x}",
-        pe.image_base + pe.entry_rva as u64
-    );
-    println!(
-        "  .text           {text_lo:#x}..{text_hi:#x}  ({} bytes)",
-        text.vsize
-    );
-    println!(
-        "  IAT             {iat_lo:#x}..{iat_hi:#x}  ({} bytes)",
-        pe.iat.1
-    );
-    println!("  sections        {}", pe.sections.len());
-
-    let disasm = Disassembler::from_sla(SLA_X86_64, PSPEC_X86_64, "x86-64")
-        .expect("load x86-64 SLEIGH spec");
-
-    // Pad so a decode at the tail fails for want of a valid instruction, never
-    // for want of bytes.
-    let start = text.raw_ptr as usize;
-    let len = (text.raw_size as usize).min(image.len().saturating_sub(start));
-    let mut buf = image[start..start + len].to_vec();
-    buf.extend(std::iter::repeat_n(0u8, LIFT_WINDOW));
-
-    let mut c = Census::default();
-    // Columnar projection built alongside the AoS scan, to compare both on real data.
-    // See doc/adr-win32-census.md, "Columnar equivalence".
-    let mut cols = OpColumns::default();
-    let mut off = 0usize;
-    while off < len {
-        let addr = text_lo + off as u64;
-        match disasm.lift(&buf[off..off + LIFT_WINDOW], addr) {
-            Ok(block) => {
-                let size = block.size.max(1) as usize;
-                if std::env::var("WIN32_CENSUS_DUMP").is_ok()
-                    && block
-                        .ops
-                        .iter()
-                        .any(|o| matches!(o, R2ILOp::CallInd { .. } | R2ILOp::BranchInd { .. }))
-                    && c.dumped < 4
-                {
-                    c.dumped += 1;
-                    println!("--- block @ {addr:#x} size={size}");
-                    for (i, o) in block.ops.iter().enumerate() {
-                        println!("    [{i}] {o:?}");
-                    }
-                }
-                c.instructions += 1;
-                c.bytes_swept += size as u64;
-                cols.extend(&block.ops);
-                for (op_idx, op) in block.ops.iter().enumerate() {
-                    c.ops_total += 1;
-                    *c.ops_by_kind.entry(kind_of(op)).or_insert(0) += 1;
-                    match op {
-                        R2ILOp::CallOther { userop, .. } => {
-                            c.callother_total += 1;
-                            let name = disasm
-                                .arch_spec()
-                                .user_ops
-                                .get(*userop as usize)
-                                .cloned()
-                                .unwrap_or_else(|| format!("userop#{userop}"));
-                            *c.callother_by_userop.entry(name).or_insert(0) += 1;
-                        }
-                        R2ILOp::Call { target } => {
-                            c.call_direct += 1;
-                            if target.space == SpaceId::Ram || target.space == SpaceId::Const {
-                                let t = target.offset;
-                                if t >= text_lo && t < text_hi {
-                                    c.call_into_text += 1;
-                                } else if pe.iat.1 > 0 && t >= iat_lo && t < iat_hi {
-                                    c.call_into_iat += 1;
-                                } else {
-                                    c.call_elsewhere += 1;
-                                }
-                            } else {
-                                c.call_elsewhere += 1;
-                            }
-                        }
-                        R2ILOp::CallInd { .. } => {
-                            c.call_indirect += 1;
-                            match indirect_target_slot(&block.ops, op_idx, (iat_lo, iat_hi)) {
-                                Some(slot) => {
-                                    c.callind_via_iat += 1;
-                                    c.iat_slots_called.insert(slot);
-                                }
-                                None => c.callind_unresolved += 1,
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                off += size;
-            }
-            Err(_) => {
-                c.decode_failures += 1;
-                off += 1;
+/// Counts one op of a lifted block into the census.
+fn tally_op(c: &mut Census, disasm: &Disassembler, ops: &[R2ILOp], op_idx: usize, r: &Ranges) {
+    let op = &ops[op_idx];
+    c.ops_total += 1;
+    *c.ops_by_kind.entry(kind_of(op)).or_insert(0) += 1;
+    match op {
+        R2ILOp::CallOther { userop, .. } => {
+            c.callother_total += 1;
+            let name = disasm
+                .arch_spec()
+                .user_ops
+                .get(*userop as usize)
+                .cloned()
+                .unwrap_or_else(|| format!("userop#{userop}"));
+            *c.callother_by_userop.entry(name).or_insert(0) += 1;
+        }
+        R2ILOp::Call { target } => {
+            c.call_direct += 1;
+            let addressed = target.space == SpaceId::Ram || target.space == SpaceId::Const;
+            let t = target.offset;
+            if addressed && t >= r.text.0 && t < r.text.1 {
+                c.call_into_text += 1;
+            } else if addressed && r.has_iat && t >= r.iat.0 && t < r.iat.1 {
+                c.call_into_iat += 1;
+            } else {
+                c.call_elsewhere += 1;
             }
         }
+        R2ILOp::CallInd { .. } => {
+            c.call_indirect += 1;
+            match indirect_target_slot(ops, op_idx, r.iat) {
+                Some(slot) => {
+                    c.callind_via_iat += 1;
+                    c.iat_slots_called.insert(slot);
+                }
+                None => c.callind_unresolved += 1,
+            }
+        }
+        _ => {}
     }
+}
 
+/// Prints the first four blocks with an indirect transfer when `WIN32_CENSUS_DUMP` is set.
+fn dump_block(c: &mut Census, addr: u64, size: usize, ops: &[R2ILOp]) {
+    let indirect = ops
+        .iter()
+        .any(|o| matches!(o, R2ILOp::CallInd { .. } | R2ILOp::BranchInd { .. }));
+    if std::env::var("WIN32_CENSUS_DUMP").is_err() || !indirect || c.dumped >= 4 {
+        return;
+    }
+    c.dumped += 1;
+    println!("--- block @ {addr:#x} size={size}");
+    for (i, o) in ops.iter().enumerate() {
+        println!("    [{i}] {o:?}");
+    }
+}
+
+/// The sweep, op mix and call populations.
+fn print_report(c: &Census, len: usize) {
     println!("\n== sweep (linear, whole .text incl. CRT) ==");
     println!("  instructions    {}", c.instructions);
     println!("  decode failures {}", c.decode_failures);
@@ -328,8 +271,10 @@ fn main() {
         "\n  call sites: own-code {own_calls} vs OS {os_calls}  ->  {:.1}% of resolved calls stay inside the binary",
         100.0 * own_calls as f64 / denom as f64
     );
+}
 
-    let captured = c.ops_total - c.callother_total;
+/// The columnar projection must count as the AoS scan does; optionally dumps the columns.
+fn check_columns(cols: &OpColumns, c: &Census) {
     // Columnar equivalence on the real stream: the projection must answer as the AoS scan does.
     // See doc/adr-win32-census.md, "Columnar equivalence".
     assert_eq!(
@@ -378,6 +323,89 @@ fn main() {
         "\n== columnar equivalence == OK  ({} ops projected; CallOther/Call/CallInd match)",
         cols.len()
     );
+}
+
+fn main() {
+    let path = std::env::args().nth(1).unwrap_or_else(|| {
+        eprintln!("usage: win32_census <path-to-pe.exe>");
+        std::process::exit(2);
+    });
+    let image = std::fs::read(&path).expect("read PE");
+    let pe = parse_pe(&image).expect("parse PE");
+
+    let text = pe
+        .sections
+        .iter()
+        .find(|s| s.name == ".text")
+        .expect(".text section");
+
+    let text_lo = pe.image_base + text.va as u64;
+    let text_hi = text_lo + text.vsize as u64;
+    let iat_lo = pe.image_base + pe.iat.0 as u64;
+    let iat_hi = iat_lo + pe.iat.1 as u64;
+
+    println!("== image ==");
+    println!("  file            {path}");
+    println!("  image_base      {:#x}", pe.image_base);
+    println!(
+        "  entry           {:#x}",
+        pe.image_base + pe.entry_rva as u64
+    );
+    println!(
+        "  .text           {text_lo:#x}..{text_hi:#x}  ({} bytes)",
+        text.vsize
+    );
+    println!(
+        "  IAT             {iat_lo:#x}..{iat_hi:#x}  ({} bytes)",
+        pe.iat.1
+    );
+    println!("  sections        {}", pe.sections.len());
+
+    let disasm = Disassembler::from_sla(SLA_X86_64, PSPEC_X86_64, "x86-64")
+        .expect("load x86-64 SLEIGH spec");
+
+    // Pad so a decode at the tail fails for want of a valid instruction, never
+    // for want of bytes.
+    let start = text.raw_ptr as usize;
+    let len = (text.raw_size as usize).min(image.len().saturating_sub(start));
+    let mut buf = image[start..start + len].to_vec();
+    buf.extend(std::iter::repeat_n(0u8, LIFT_WINDOW));
+
+    let ranges = Ranges {
+        text: (text_lo, text_hi),
+        iat: (iat_lo, iat_hi),
+        has_iat: pe.iat.1 > 0,
+    };
+    let mut c = Census::default();
+    // Columnar projection built alongside the AoS scan, to compare both on real data.
+    // See doc/adr-win32-census.md, "Columnar equivalence".
+    let mut cols = OpColumns::default();
+    let mut off = 0usize;
+    while off < len {
+        let addr = text_lo + off as u64;
+        match disasm.lift(&buf[off..off + LIFT_WINDOW], addr) {
+            Ok(block) => {
+                let size = block.size.max(1) as usize;
+                dump_block(&mut c, addr, size, &block.ops);
+                c.instructions += 1;
+                c.bytes_swept += size as u64;
+                cols.extend(&block.ops);
+                for op_idx in 0..block.ops.len() {
+                    tally_op(&mut c, &disasm, &block.ops, op_idx, &ranges);
+                }
+                off += size;
+            }
+            Err(_) => {
+                c.decode_failures += 1;
+                off += 1;
+            }
+        }
+    }
+
+    print_report(&c, len);
+
+    let captured = c.ops_total - c.callother_total;
+    check_columns(&cols, &c);
 
     println!("\n== headline ==");
     println!(

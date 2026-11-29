@@ -90,6 +90,19 @@ impl Mos6502 {
         b
     }
 
+    /// Binary-mode ADC of `m` into A; V from the operand signs, not the carry-in.
+    fn adc(&mut self, m: u8) {
+        let a_old = self.a;
+        let carry_in: u16 = if self.get_flag(flag::C) { 1 } else { 0 };
+        let sum: u16 = a_old as u16 + m as u16 + carry_in;
+        let result = sum as u8;
+        let overflow = (a_old ^ result) & (m ^ result) & 0x80 != 0;
+        self.a = result;
+        self.set_flag(flag::C, sum > 0xFF);
+        self.set_flag(flag::V, overflow);
+        self.set_zn(self.a);
+    }
+
     /// Execute one instruction; `Err` names any unimplemented opcode.
     /// See doc/adr-mos6502-oracle.md, "Step semantics".
     pub fn step(&mut self) -> Result<(), String> {
@@ -140,17 +153,7 @@ impl Mos6502 {
             // See doc/adr-mos6502-oracle.md, "ADC zero page".
             0x65 => {
                 let addr = self.fetch_u8() as usize;
-                let m = self.mem[addr];
-                let a_old = self.a;
-                let carry_in: u16 = if self.get_flag(flag::C) { 1 } else { 0 };
-                let sum: u16 = a_old as u16 + m as u16 + carry_in;
-                let result = sum as u8;
-                let carry_out = sum > 0xFF;
-                let overflow = (a_old ^ result) & (m ^ result) & 0x80 != 0;
-                self.a = result;
-                self.set_flag(flag::C, carry_out);
-                self.set_flag(flag::V, overflow);
-                self.set_zn(self.a);
+                self.adc(self.mem[addr]);
             }
 
             // ROR A: 9-bit rotate through C.

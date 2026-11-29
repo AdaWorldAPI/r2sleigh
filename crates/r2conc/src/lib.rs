@@ -907,7 +907,7 @@ mod tests {
             },
             R2ILOp::CBranch {
                 target: loop_head,
-                cond: cond.clone(),
+                cond,
             },
         ];
         st.write(&i, 1).unwrap();
