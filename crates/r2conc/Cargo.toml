@@ -23,3 +23,6 @@ sleigh-config = { workspace = true, default-features = false }
 [[test]]
 name = "live_regfile"
 required-features = ["probe-6502"]
+
+[lints]
+workspace = true
