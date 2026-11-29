@@ -12,7 +12,8 @@ pub struct LiftContext {
     /// Architecture specification being built
     pub arch: ArchSpec,
 
-    /// Mapping from Sleigh space names to SpaceId
+    /// Sleigh space names, lowercased by [`space_key`], to SpaceId; specs spell `RAM` and `ram`.
+    /// See doc/adr-address-spaces.md, "Space names in lifting state".
     space_map: FxHashMap<String, SpaceId>,
 
     /// Counter for unique space IDs
@@ -43,7 +44,7 @@ impl LiftContext {
 
         // Rebuild space map from the arch spec
         for space in &arch.spaces {
-            space_map.insert(space.name.clone(), space.id);
+            space_map.insert(space_key(&space.name), space.id);
         }
 
         // Also add standard space aliases
@@ -122,7 +123,7 @@ impl LiftContext {
         endianness: Option<Endianness>,
     ) -> SpaceId {
         // Check if it's a standard space
-        if let Some(&space_id) = self.space_map.get(name) {
+        if let Some(&space_id) = self.space_map.get(&space_key(name)) {
             // Update the existing space definition
             let space = AddressSpace {
                 id: space_id,
@@ -136,6 +137,7 @@ impl LiftContext {
                 valid_ranges: Vec::new(),
                 bank_id: None,
                 segment_id: None,
+                aliases: None,
             };
             self.arch.add_space(space);
             return space_id;
@@ -157,16 +159,17 @@ impl LiftContext {
             valid_ranges: Vec::new(),
             bank_id: None,
             segment_id: None,
+            aliases: None,
         };
         self.arch.add_space(space);
-        self.space_map.insert(name.into(), space_id);
+        self.space_map.insert(space_key(name), space_id);
 
         space_id
     }
 
-    /// Look up a space ID by name.
+    /// Look up a space ID by name, ignoring ASCII case.
     pub fn get_space(&self, name: &str) -> Option<SpaceId> {
-        self.space_map.get(name).copied()
+        self.space_map.get(&space_key(name)).copied()
     }
 
     /// Add a register definition.
@@ -185,6 +188,12 @@ impl LiftContext {
     pub fn finish(self) -> ArchSpec {
         self.arch
     }
+}
+
+/// The `space_map` key for a SLEIGH space name: ASCII-lowercased, so `RAM` and
+/// `ram` name the same space.
+fn space_key(name: &str) -> String {
+    name.to_ascii_lowercase()
 }
 
 #[cfg(test)]
@@ -210,6 +219,29 @@ mod tests {
         let custom = ctx.add_space("io", 2, false);
         assert!(matches!(custom, SpaceId::Custom(0)));
         assert_eq!(ctx.get_space("io"), Some(SpaceId::Custom(0)));
+    }
+
+    /// The 6502 names its memory `RAM`; it must resolve to `SpaceId::Ram`, not a custom space.
+    /// See doc/adr-address-spaces.md, "Space names in lifting state".
+    #[test]
+    fn test_space_names_match_case_insensitively() {
+        let mut ctx = LiftContext::new("6502");
+        assert_eq!(ctx.add_space("RAM", 2, true), SpaceId::Ram);
+        assert_eq!(ctx.get_space("Ram"), Some(SpaceId::Ram));
+        assert_eq!(ctx.add_space("OTHER", 2, false), SpaceId::Custom(0));
+        assert_eq!(ctx.get_space("other"), Some(SpaceId::Custom(0)));
+        let arch = ctx.finish();
+        let ram = arch.spaces.iter().find(|s| s.id == SpaceId::Ram).unwrap();
+        assert_eq!(ram.name, "RAM", "the spec's own spelling is kept");
+        assert!(
+            !arch.spaces.iter().any(|s| s.id == SpaceId::Custom(1)),
+            "RAM must not have minted a second custom space"
+        );
+
+        // Rebuilding the context from the spec keeps the same mapping.
+        let ctx = LiftContext::from_arch_spec(arch);
+        assert_eq!(ctx.get_space("ram"), Some(SpaceId::Ram));
+        assert_eq!(ctx.get_space("Other"), Some(SpaceId::Custom(0)));
     }
 
     #[test]

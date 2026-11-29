@@ -79,6 +79,12 @@ impl Varnode {
         Some(((self.offset << shift) as i64) >> shift)
     }
 
+    /// False exactly when the space is [`SpaceId::Unresolved`]; a write path must refuse it.
+    /// See doc/adr-address-spaces.md, "Persistable varnodes".
+    pub fn is_persistable(&self) -> bool {
+        !self.space.is_unresolved()
+    }
+
     /// Returns true if this is a constant.
     pub fn is_const(&self) -> bool {
         self.space.is_const()

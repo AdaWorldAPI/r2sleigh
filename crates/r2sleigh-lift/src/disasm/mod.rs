@@ -1514,6 +1514,12 @@ struct DisasmInstructionWrapper<'a> {
 }
 
 impl<'a> PcodeSource for DisasmInstructionWrapper<'a> {
+    fn addr_size(&self) -> Option<u32> {
+        // The default CODE space's address width — the one a branch target
+        // addresses into. Read from the loaded spec, never assumed.
+        u32::try_from(self.disasm.default_code_space().address_size).ok()
+    }
+
     fn output(&self) -> Option<Varnode> {
         // translate_pcode_op validates every operand before creating this view.
         self.instr
@@ -2417,6 +2423,7 @@ impl Disassembler {
             SpaceId::Unique => format!("tmp:0x{:x}", vn.offset),
             SpaceId::Ram => format!("[0x{:x}]:{}", vn.offset, vn.size),
             SpaceId::Custom(n) => format!("space{}:0x{:x}", n, vn.offset),
+            SpaceId::Unresolved => format!("unresolved:0x{:x}", vn.offset),
         }
     }
 
@@ -3700,8 +3707,7 @@ impl Disassembler {
 
             // Control flow
             OpCode::Branch => {
-                let target =
-                    translate::require_input(&source, 0, "BRANCH").map_err(translate_err)?;
+                let target = translate::cf_target(&source, 0, "BRANCH").map_err(translate_err)?;
                 Ok(Some(R2ILOp::Branch { target }))
             }
 
@@ -3716,7 +3722,7 @@ impl Disassembler {
             }
 
             OpCode::Call => {
-                let target = translate::require_input(&source, 0, "CALL").map_err(translate_err)?;
+                let target = translate::cf_target(&source, 0, "CALL").map_err(translate_err)?;
                 Ok(Some(R2ILOp::Call { target }))
             }
 
