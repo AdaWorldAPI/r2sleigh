@@ -1,61 +1,5 @@
-//! `r2conc` — the **concrete slab executor** for R2IL: realtime,
-//! op-at-a-time interpretation of the concrete subset over **zero-copy
-//! machine state**.
-//!
-//! # Why this crate exists beside `r2sym`
-//!
-//! `r2sym` is a *symbolic* executor — string-keyed register maps, sparse
-//! per-byte memory, `Clone` values carrying Z3 ASTs, whole-state forks per
-//! step. All of that is correct for path exploration and exactly wrong for
-//! realtime execution. The IL itself never asked for it: a
-//! [`Varnode`] `{space, offset, size}` is already a slice descriptor —
-//! the IR was born zero-copy; only the executor materialized.
-//!
-//! This crate is the executor the descriptor implies:
-//!
-//! - **State is slabs.** One flat byte slab per address space —
-//!   [`SlabState`] *borrows* `register` and `ram` (`&mut [u8]`), so the
-//!   machine state can live wherever the caller keeps it (a facet
-//!   register, a lane slab, a mapped file) and is never copied in or out.
-//!   `unique` is owned scratch — the one space whose contents are
-//!   never persisted, so ownership there is not a copy of anything.
-//! - **Values are transient.** A read is an LE load from a slab slice into
-//!   a `u64`; a write is an LE store. Nothing is reified, keyed, hashed,
-//!   or cloned. (Rust's `Copy` + monomorphization already provide what
-//!   Valhalla's value classes promise; a slab addressed by
-//!   `(offset, size)` is what Panama's `MemorySegment` promises.)
-//! - **Unsupported means LOUD.** Ops outside the concrete subset (floats,
-//!   atomics, `CallOther`, SSA-analysis forms) return
-//!   [`ConcError::Unsupported`] — never a silent skip. A concrete
-//!   executor that guesses is worse than one that stops.
-//!
-//! # Semantics anchor
-//!
-//! Where an op's edge behaviour has more than one defensible reading, this
-//! crate matches `r2sym` (the fork's own executor), so the two can be run
-//! differentially: `IntCarry` is the carry-out (`(a + b) mod 2^w <u a`),
-//! shifts of `>= width` produce 0 (arithmetic right: sign fill),
-//! `Subpiece.offset` counts **bytes**, comparisons and booleans write 0/1.
-//!
-//! # Control flow
-//!
-//! [`step`](SlabState::step) is one op; sequencing is the caller's.
-//! Direct `Branch`/`CBranch`/`Call` targets follow p-code semantics — the
-//! target varnode's **offset IS the address** (no load); `BranchInd` /
-//! `CallInd` / `Return` read the varnode's **value**. `step` reports the
-//! outcome as [`Control`]; the caller maps addresses onto its own program
-//! representation.
-//!
-//! # Disable-run log (each verified red-then-green before commit)
-//!
-//! | falsifier | disable | observed red |
-//! |---|---|---|
-//! | carry two-sided | carry computed at u64 width, unmasked | 0xFF+1 reports no carry |
-//! | ashr sign fill | arithmetic right fills zero | 0x81 >>s 9 gives 0, not 0xFF |
-//! | direct-target semantics | `Branch` loads the target's value | jumps to the planted decoy |
-//! | subpiece refusal | out-of-range returns 0 | the refusal test sees `Ok` |
-//! | width-relative lzcount | `leading_zeros()` on the raw u64 | u8 0x01 counts 63 |
-//! | LE store | write emits BE bytes | field-isolation + Piece round-trip fail |
+//! `r2conc`: the concrete slab executor for R2IL, stepping one op at a time over borrowed slabs.
+//! See doc/adr-r2conc.md, "Why this crate exists beside `r2sym`".
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -88,9 +32,8 @@ pub enum ConcError {
     /// A `Custom(n)` space with no slab registered.
     #[error("no slab registered for custom space {0}")]
     UnknownSpace(u32),
-    /// The lift could not resolve this space handle, so execution cannot
-    /// know which slab it means. See [`r2il::SpaceId::Unresolved`] — this is
-    /// deliberately an error rather than a fallback to RAM.
+    /// The lift left this space handle unresolved, so no slab can be chosen; never a RAM fallback.
+    /// See doc/adr-r2conc.md, "Unresolved space".
     #[error("space was unresolved at lift time — no slab can be chosen")]
     UnresolvedSpace,
     /// Unsigned or signed division / remainder by zero.
@@ -104,9 +47,8 @@ pub enum ConcError {
         /// Source varnode size in bytes.
         size: u32,
     },
-    /// A control transfer whose target lies in the constant space — a
-    /// p-code-relative branch within one machine instruction, which this
-    /// executor's machine-address [`Control`] vocabulary cannot express.
+    /// A control transfer into the constant space: a p-code-relative branch, not an address.
+    /// See doc/adr-r2conc.md, "Constant-space branch targets".
     #[error("branch target in Const space: a p-code-relative branch, not an address")]
     PcodeRelativeBranch,
     /// The op is outside the concrete subset. Loud by design.
@@ -121,46 +63,15 @@ pub enum Control {
     Next,
     /// Transfer to this address (direct or conditional branch taken).
     Jump(u64),
-    /// Call this address. Stack discipline is the lifted code's own
-    /// (the 6502 pushes its return address through Ram itself); this
-    /// executor adds none.
+    /// Call this address. Stack discipline is the lifted code's own; this executor adds none.
+    /// See doc/adr-r2conc.md, "Stack discipline".
     Call(u64),
     /// Return to this address.
     Return(u64),
 }
 
 /// Zero-copy concrete machine state: one flat slab per address space.
-///
-/// `register` and `ram` are **borrowed** — the state lives with the
-/// caller. `unique` is owned scratch (never persisted, per the space's own
-/// contract). `Custom(n)` slabs are registered explicitly, so a caller
-/// that forgets one gets [`ConcError::UnknownSpace`], not a silently
-/// conjured slab.
-///
-/// # Correction (2026-08-26, measured)
-///
-/// An earlier revision of this doc said the 6502 lift mints `Custom`
-/// spaces because the space-alias map is case-sensitive (the 6502 names
-/// its space `RAM`; the map's keys are lowercase). **That conflated two
-/// different code paths, and is false for the one that matters here.**
-///
-/// - TRUE of `r2sleigh_lift::context::LiftContext` / `ArchSpec`: its
-///   alias map is seeded with lowercase keys and looked up by exact
-///   match, so `"RAM"` misses and a fresh `Custom(n)` is minted. That is
-///   the *metadata* path.
-/// - FALSE of the `Vec<R2ILOp>` stream this executor consumes:
-///   `r2sleigh_lift::disasm::translate_space` dispatches on libsla's
-///   `AddressSpaceType`, never on the space's name. The 6502 declares
-///   `RAM type=ram_space`, which libsla reports as `Processor`, which
-///   maps to [`SpaceId::Ram`]. Case never enters the decision.
-///
-/// Measured directly: lifting `LSR $F0` at `$C004` yields
-/// `Copy { dst: tmp, src: [0xf0]:1 }`, and `[..]` is `format_varnode`'s
-/// rendering for [`SpaceId::Ram`]. So 6502 memory arrives here as `Ram`,
-/// and `Custom(n)` support is correct machinery this architecture simply
-/// does not need. The generalizable lesson: **a finding about a data
-/// structure is not automatically a finding about every path that touches
-/// it.**
+/// `register`/`ram` are borrowed, `unique` is owned scratch; see doc/adr-r2conc.md, "`SlabState`".
 pub struct SlabState<'a> {
     register: &'a mut [u8],
     ram: &'a mut [u8],
@@ -201,9 +112,8 @@ impl<'a> SlabState<'a> {
         }
     }
 
-    /// Register the slab for a `Custom(n)` space. Last registration for an
-    /// id wins. (See the type's Correction note: the 6502 is NOT an
-    /// example of this — its memory lifts to [`SpaceId::Ram`].)
+    /// Register the slab for a `Custom(n)` space; the last registration for an id wins.
+    /// The 6502 is not an example: see doc/adr-r2conc.md, "`SlabState`" (correction).
     pub fn with_custom(mut self, id: u32, slab: &'a mut [u8]) -> Self {
         self.custom.retain(|(i, _)| *i != id);
         self.custom.push((id, slab));
@@ -221,9 +131,8 @@ impl<'a> SlabState<'a> {
                 .find(|(i, _)| *i == n)
                 .map(|(_, s)| &mut **s)
                 .ok_or(ConcError::UnknownSpace(n)),
-            // Fail closed. An unresolved handle names no space, so there is
-            // no slab that could be the right one -- and guessing RAM would
-            // silently corrupt whichever slab it actually meant.
+            // Fail closed: an unresolved handle names no slab, and guessing RAM would corrupt one.
+            // See doc/adr-r2conc.md, "Unresolved space".
             SpaceId::Unresolved => Err(ConcError::UnresolvedSpace),
             SpaceId::Const => unreachable!("Const handled before slab lookup"),
         }
@@ -284,9 +193,8 @@ impl<'a> SlabState<'a> {
         Ok(Varnode::new(space, a, size))
     }
 
-    /// The address a DIRECT control transfer names: the target varnode's
-    /// own offset. Refuses a constant-space target, which is a
-    /// p-code-relative branch rather than an address (see [`Self::step`]).
+    /// The address a DIRECT control transfer names: the target varnode's own offset.
+    /// Refuses a constant-space target; see doc/adr-r2conc.md, "Constant-space branch targets".
     fn direct_target(target: &Varnode) -> Result<u64, ConcError> {
         if target.space == SpaceId::Const {
             return Err(ConcError::PcodeRelativeBranch);
@@ -451,9 +359,8 @@ impl<'a> SlabState<'a> {
                 self.write(dst, mask((h << (8 * lo.size)) | l, dst.size))?;
                 Ok(Control::Next)
             }
-            // r2sym anchor: offset counts BYTES; at/past the source width
-            // r2sym yields Unknown — the concrete reading of "unknown" is a
-            // refusal, not a zero.
+            // r2sym anchor: offset counts BYTES; at or past the source width is a refusal, not 0.
+            // See doc/adr-r2conc.md, "Semantics anchor".
             Op::Subpiece { dst, src, offset } => {
                 if *offset >= src.size {
                     return Err(ConcError::SubpieceOutOfRange {
@@ -470,20 +377,8 @@ impl<'a> SlabState<'a> {
                 un!(dst, src, |x, w| u64::from(x.leading_zeros() - (64 - 8 * w)))
             }
 
-            // Direct control transfer: the target varnode's OFFSET is the
-            // address (p-code semantics — no load, no read).
-            //
-            // EXCEPT when the target sits in the CONSTANT space, which in
-            // p-code does not name an address at all: it is a branch
-            // relative to the current *p-code index within one machine
-            // instruction*. This executor's `Control` vocabulary addresses
-            // machine instructions, so it cannot express that — and per
-            // this crate's own contract it refuses rather than misreading
-            // a relative displacement as an absolute address, which is
-            // exactly the silent-wrong the design exists to prevent. A
-            // NOT-taken conditional branch to constant space still falls
-            // through correctly, because falling through is what it means;
-            // only the taken transfer is inexpressible.
+            // Direct transfer: the target's OFFSET is the address, no load; Const space is refused.
+            // See doc/adr-r2conc.md, "Constant-space branch targets".
             Op::Branch { target } => Self::direct_target(target).map(Control::Jump),
             Op::CBranch { target, cond } => {
                 if self.read(cond)? != 0 {
@@ -571,9 +466,8 @@ mod tests {
         Varnode::constant(v, size)
     }
 
-    /// Field isolation: a 2-byte write at offset 3 is LE and touches
-    /// NOTHING else in the slab (the I-LEGACY field-isolation matrix
-    /// shape, applied to the register file).
+    /// Field isolation: a 2-byte write at offset 3 is LE and touches NOTHING else in the slab.
+    /// See doc/adr-r2conc.md, "Test notes (`src/lib.rs`)".
     #[test]
     fn sub_slab_writes_are_le_and_touch_nothing_else() {
         let mut r = [0xAAu8; 8];
@@ -857,10 +751,8 @@ mod tests {
         assert_eq!(zp[2], 9);
     }
 
-    /// Direct branch targets are the varnode's OFFSET (p-code semantics —
-    /// no load), indirect targets are its VALUE; the anti-vacuity half
-    /// plants a decoy value AT the offset so a loading implementation
-    /// answers differently and fails.
+    /// Direct branch targets are the varnode's OFFSET, indirect ones its VALUE; a decoy at the
+    /// offset fails a loading implementation. See doc/adr-r2conc.md, "Test notes (`src/lib.rs`)".
     #[test]
     fn direct_targets_are_offsets_indirect_targets_are_values() {
         let mut r = [0u8; 8];
@@ -908,12 +800,8 @@ mod tests {
         );
     }
 
-    /// A control transfer into CONST space is a p-code-relative branch,
-    /// not an address, and is refused rather than silently misread as one.
-    /// Two-sided on the taken/not-taken axis: the NOT-taken conditional
-    /// falls through correctly (falling through IS its meaning), and the
-    /// paired Ram-space arm proves the refusal discriminates on the SPACE
-    /// rather than rejecting every branch.
+    /// A control transfer into CONST space is refused, not misread as an address; two-sided.
+    /// See doc/adr-r2conc.md, "Constant-space branch targets".
     #[test]
     fn a_constant_space_branch_target_is_refused_not_misread_as_an_address() {
         let mut r = [0u8; 8];
@@ -992,9 +880,8 @@ mod tests {
         );
     }
 
-    /// End-to-end: a real loop (sum 1..=5) sequenced by the caller — the
-    /// crate's contract is step-only, so the test IS the reference
-    /// sequencer shape: addresses map to op indices, `Control` drives.
+    /// End-to-end: a real loop (sum 1..=5) sequenced by the caller, `Control` driving addresses.
+    /// See doc/adr-r2conc.md, "Test notes (`src/lib.rs`)".
     #[test]
     fn a_caller_sequenced_loop_computes_the_hand_derived_sum() {
         let mut r = [0u8; 8];

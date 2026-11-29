@@ -35,7 +35,11 @@ fn run(code: &[u8]) -> (Disassembler, State<impl r2il::eval::Mapped + use<>>) {
         let mut window = code[offset..].to_vec();
         window.resize(16, 0xea);
         let block = disasm.lift(&window, 0x0200 + offset as u64).expect("lift");
-        assert!(!block.ops.contains(&R2ILOp::Unimplemented), "{:?}", block.ops);
+        assert!(
+            !block.ops.contains(&R2ILOp::Unimplemented),
+            "{:?}",
+            block.ops
+        );
         for op in &block.ops {
             assert_eq!(step(op, &mut state), Flow::Next, "{op:?}");
         }
