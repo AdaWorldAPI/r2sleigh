@@ -122,7 +122,7 @@ fn indirect_target_slot(ops: &[R2ILOp], idx: usize, iat: (u64, u64)) -> Option<u
         R2ILOp::CallInd { target } => target,
         _ => return None,
     };
-    // Walk backwards for the op that produced this temporary (a `Copy` from Ram, or a `Load`).
+    // Walk backwards for the op that produced this temporary (a `Load`, or a `Copy` from Ram).
     // See doc/adr-win32-census.md, "Indirect IAT calls".
     for prev in ops[..idx].iter().rev() {
         let (dst, addr) = match prev {
@@ -384,8 +384,13 @@ fn main() {
     while off < len {
         let addr = text_lo + off as u64;
         match disasm.lift(&buf[off..off + LIFT_WINDOW], addr) {
+            // A zero size would stall the sweep and one past `.text` would count bytes outside it.
+            Ok(block) if block.size == 0 || block.size as usize > len - off => {
+                c.decode_failures += 1;
+                off += 1;
+            }
             Ok(block) => {
-                let size = block.size.max(1) as usize;
+                let size = block.size as usize;
                 dump_block(&mut c, addr, size, &block.ops);
                 c.instructions += 1;
                 c.bytes_swept += size as u64;

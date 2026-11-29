@@ -77,11 +77,16 @@ Comment inside `indirect_target_slot`:
 
 > Walk backwards for the op that produced this temporary.
 >
-> MEASURED (not assumed — see the module docs): SLEIGH lifts
-> `call qword ptr [rip+disp]` as a `Copy` whose SOURCE is a `Ram`-space
-> varnode holding the already-folded absolute address, NOT as a `Load`.
-> Both shapes are accepted: `Copy`-from-Ram is what x86-64 produces here,
-> `Load` is kept for lifts that model the fetch explicitly.
+> SLEIGH lifts `call qword ptr [rip+disp]` as a `Load` whose address is a
+> `Const` varnode holding the already-folded absolute address.
+> `a_rip_relative_iat_call_loads_its_slot_from_a_constant_address`
+> (`crates/r2sleigh-lift/tests/indirect_target_width.rs`) pins that shape.
+> A `Copy` from a `Ram` varnode is also accepted, for lifts that fold the
+> fetch into the operand.
+
+*Corrected 2026-11-29: this section said the lift is a `Copy` from Ram and
+not a `Load`. The test above measures a `Load`, which matches the doc
+comment quoted first.*
 
 ## Columnar equivalence
 
