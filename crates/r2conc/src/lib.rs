@@ -199,25 +199,22 @@ impl<'a> SlabState<'a> {
     /// Computes a value operation with `r2il::eval::apply` and writes it to `dst`.
     fn value(
         &mut self,
-        op: &R2ILOp,
         operation: Operation,
         dst: &Varnode,
         operands: &[&Varnode],
     ) -> Result<Control, ConcError> {
-        if let R2ILOp::Subpiece { src, offset, .. } = op
-            && *offset >= src.size
+        if let Operation::Subpiece { offset } = operation
+            && let Some(src) = operands.first()
+            && offset >= src.size
         {
             return Err(ConcError::SubpieceOutOfRange {
-                offset: *offset,
+                offset,
                 size: src.size,
             });
         }
         let divides = matches!(
-            op,
-            R2ILOp::IntDiv { .. }
-                | R2ILOp::IntSDiv { .. }
-                | R2ILOp::IntRem { .. }
-                | R2ILOp::IntSRem { .. }
+            operation,
+            Operation::Div | Operation::SDiv | Operation::Rem | Operation::SRem
         );
         let mut words = Vec::with_capacity(operands.len());
         for (index, operand) in operands.iter().enumerate() {
@@ -243,7 +240,7 @@ impl<'a> SlabState<'a> {
         // Every value operation computes through the evaluator, so the two cannot disagree.
         // See doc/adr-r2conc.md, "Semantics anchor".
         if let Some((operation, dst, operands)) = Operation::of(op) {
-            return self.value(op, operation, dst, &operands);
+            return self.value(operation, dst, &operands);
         }
         match op {
             Op::Load { dst, space, addr } => {
