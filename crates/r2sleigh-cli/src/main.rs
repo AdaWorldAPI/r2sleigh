@@ -921,11 +921,8 @@ fn get_disassembler_with_spec(arch: &str) -> Result<(Disassembler, r2il::ArchSpe
             .map_err(|e| e.to_string())?;
             Ok((disasm, spec))
         }
-        // The 8-bit family. Both parts share one pspec (Ghidra ships only
-        // 6502.pspec) but NOT one .sla: the 65C02 adds opcodes the NMOS part
-        // leaves undefined and fixes NMOS bugs a conformance corpus exercises,
-        // so aliasing them would grade an NMOS test against CMOS semantics and
-        // pass.
+        // 6502 and 65C02 share one pspec but not one .sla; aliasing would grade NMOS as CMOS.
+        // See doc/adr-address-spaces.md, "8-bit family profiles".
         #[cfg(feature = "m6502")]
         "6502" | "mos6502" | "nmos6502" => {
             let spec = build_arch_spec(

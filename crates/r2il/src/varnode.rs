@@ -79,16 +79,8 @@ impl Varnode {
         Some(((self.offset << shift) as i64) >> shift)
     }
 
-    /// Whether this varnode may be written to a persisted row.
-    ///
-    /// False exactly when its space is [`SpaceId::Unresolved`]: a handle the
-    /// lifter could not resolve, so a later run could not reproduce the row.
-    /// A write path must refuse it rather than store a fact about a dead
-    /// process.
-    ///
-    /// This is a guard to be called, not an automatic one. `Serialize` still
-    /// succeeds (it renders the token `"Unresolved"`), because serde also
-    /// backs in-process cache keys and diagnostic JSON.
+    /// False exactly when the space is [`SpaceId::Unresolved`]; a write path must refuse it.
+    /// See doc/adr-address-spaces.md, "Persistable varnodes".
     pub fn is_persistable(&self) -> bool {
         !self.space.is_unresolved()
     }

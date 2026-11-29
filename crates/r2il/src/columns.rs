@@ -1,56 +1,10 @@
-//! `OpColumns` — a struct-of-arrays projection over an op stream.
-//!
-//! # Why a projection and not a rewrite
-//!
-//! Converting `R2ILOp` itself to SoA is not feasible and was measured
-//! rather than guessed: **82 variants, 1 257 construction/match sites
-//! across 34 files** in this workspace, **25 more files** in downstream
-//! repos (ruff, lance-graph, OGAR), and the enum is `Serialize` — it is a
-//! persisted wire format. That migration is weeks of work with a format
-//! break in the middle and three repos to land in lockstep.
-//!
-//! It is also unnecessary. `R2ILOp` is the *decode and execute* type; this
-//! is the *scan* type. Building columns costs one pass — but the cache
-//! path is already writing the stream somewhere ([`pre_lift`-style block
-//! memoization](https://example.invalid) is a write that has to happen
-//! anyway), so a cache that stores columns instead of `Vec<R2ILOp>` pays
-//! **no conversion at all**. It chose a different output shape for a write
-//! it was already doing.
-//!
-//! The same idea the substrate uses everywhere: *the durable form and the
-//! working form do not have to be the same type.* A `ClassView` projecting
-//! a dumb byte register is this, one layer up.
-//!
-//! # What this is for
-//!
-//! Scans. Every analysis the Win32 census performs is a filter over an
-//! array of tagged records — count ops by kind, find every `CallOther`,
-//! classify call targets by address range, find constant-address `Ram`
-//! varnodes for a prefetch walk. On `Vec<R2ILOp>` those stride 144 bytes
-//! and touch a different cache line per element. On columns they are
-//! contiguous `u8`/`u64` sweeps, which is the shape `ndarray::simd`'s mask
-//! surface (`eq_u32_to_mask`, `masked_strided_group_sum`) already consumes.
-//!
-//! **No SIMD here.** This crate has no `ndarray` dependency and gains none;
-//! the columns are laid out so a *consumer* that has one can vectorize.
-//! Whether that is worth doing is a profiling question nobody has answered
-//! — `tesseract-rs` measured an obvious-looking SIMD target at 2.85 % of a
-//! page and correctly declined it.
-//!
-//! # What it deliberately does not carry
-//!
-//! Only the fields scans actually filter on: the op tag, and the first
-//! varnode's space/offset. Reconstructing an `R2ILOp` from columns is a
-//! non-goal — the AoS stream remains the source of truth and every column
-//! index maps back to it positionally.
+//! `OpColumns`: a struct-of-arrays scan projection over an op stream; AoS stays the source.
+//! See doc/adr-address-spaces.md, "OpColumns projection".
 
 use crate::{R2ILOp, SpaceId, Varnode};
 
-/// A dense tag per op, stable and small enough to compare in bulk.
-///
-/// Deliberately NOT the 82-variant discriminant: scans group by *kind of
-/// control flow*, and a scan that had to enumerate 82 values to ask "is
-/// this a call?" would defeat the purpose.
+/// A dense tag per op, grouped by kind of control flow, not the 82-variant discriminant.
+/// See doc/adr-address-spaces.md, "OpColumns projection".
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u8)]
 pub enum OpTag {
@@ -86,12 +40,8 @@ impl OpTag {
     }
 }
 
-/// Dense encoding of a varnode's address space, for bulk comparison.
-///
-/// `Custom(n)` collapses to a single tag on purpose: the census measured
-/// `n` to be **different on every process** for the x86-64 lift, so the
-/// integer is a run-local handle and must never be a scan key. Callers
-/// needing the specific space read the AoS op at the same index.
+/// Dense address-space tag; `Custom(n)` collapses to one tag because `n` is run-local.
+/// See doc/adr-address-spaces.md, "OpColumns projection".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum SpaceTag {
@@ -128,11 +78,8 @@ pub struct OpColumns {
     pub offset: Vec<u64>,
 }
 
-/// The varnode a scan cares about for a given op.
-///
-/// For control flow that is the target — the thing address-range
-/// classification asks about. For everything else there is no single
-/// meaningful answer, and inventing one would put noise in the column.
+/// The varnode a scan cares about: the target for control flow, none otherwise.
+/// See doc/adr-address-spaces.md, "OpColumns projection".
 fn primary(op: &R2ILOp) -> Option<&Varnode> {
     match op {
         R2ILOp::Branch { target }
@@ -169,11 +116,8 @@ impl OpColumns {
         c
     }
 
-    /// Append a stream's ops to existing columns.
-    ///
-    /// This is what makes a whole-program cache cheap: blocks are lifted
-    /// one at a time and appended, so the columns grow with the code that
-    /// actually executed rather than being rebuilt per query.
+    /// Append a stream's ops to existing columns, so a cache grows with executed code.
+    /// See doc/adr-address-spaces.md, "OpColumns projection".
     pub fn extend(&mut self, ops: &[R2ILOp]) {
         for op in ops {
             self.tag.push(OpTag::of(op) as u8);
@@ -190,12 +134,8 @@ impl OpColumns {
         }
     }
 
-    /// Indices of every op carrying `tag`.
-    ///
-    /// The scalar reference implementation. A consumer holding
-    /// `ndarray::simd` can replace the body with `eq_u32_to_mask` over
-    /// [`Self::tag`] and get the same answer — which is the point of the
-    /// layout, and why the equivalence is pinned by test.
+    /// Indices of every op carrying `tag`; the scalar reference for an `ndarray::simd` consumer.
+    /// See doc/adr-address-spaces.md, "OpColumns projection".
     pub fn find_tag(&self, tag: OpTag) -> Vec<u32> {
         let want = tag as u8;
         self.tag
@@ -215,12 +155,8 @@ impl OpColumns {
         h
     }
 
-    /// Indices whose primary varnode is a constant-address `Ram` reference
-    /// inside `[lo, hi)`.
-    ///
-    /// This is the prefetch walk's core query and the census's IAT
-    /// classification, expressed once over columns instead of twice over
-    /// the AoS stream.
+    /// Indices whose primary varnode is a constant-address `Ram` reference in `[lo, hi)`.
+    /// See doc/adr-address-spaces.md, "OpColumns projection".
     pub fn find_ram_in_range(&self, lo: u64, hi: u64) -> Vec<u32> {
         let ram = SpaceTag::Ram as u8;
         (0..self.len())
@@ -292,9 +228,8 @@ mod tests {
         assert_eq!(h[OpTag::Data as usize], 1);
     }
 
-    /// The range filter must discriminate, not merely return something —
-    /// the failure mode that produced `-> IAT 0` in the census's first
-    /// three classifiers.
+    /// The range filter must discriminate, not merely return something.
+    /// See doc/adr-address-spaces.md, "OpColumns projection".
     #[test]
     fn ram_range_filter_is_two_sided() {
         let c = OpColumns::build(&stream());

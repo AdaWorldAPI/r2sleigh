@@ -12,12 +12,8 @@ pub struct LiftContext {
     /// Architecture specification being built
     pub arch: ArchSpec,
 
-    /// Mapping from Sleigh space names, lowercased by [`space_key`], to SpaceId.
-    ///
-    /// SLEIGH specs spell a space in either case: the 6502 declares its main
-    /// memory as `RAM`. Matching case-insensitively keeps this metadata path in
-    /// step with `disasm::translate_space`, which picks the `SpaceId` from
-    /// libsla's space type and never looks at the name.
+    /// Sleigh space names, lowercased by [`space_key`], to SpaceId; specs spell `RAM` and `ram`.
+    /// See doc/adr-address-spaces.md, "Space names in lifting state".
     space_map: FxHashMap<String, SpaceId>,
 
     /// Counter for unique space IDs
@@ -225,9 +221,8 @@ mod tests {
         assert_eq!(ctx.get_space("io"), Some(SpaceId::Custom(0)));
     }
 
-    /// The 6502 names its main memory `RAM`. It must resolve to the fixed
-    /// `SpaceId::Ram`, as the lifted ops already do, not mint a custom space;
-    /// a genuinely custom space still gets one, and keeps its own spelling.
+    /// The 6502 names its memory `RAM`; it must resolve to `SpaceId::Ram`, not a custom space.
+    /// See doc/adr-address-spaces.md, "Space names in lifting state".
     #[test]
     fn test_space_names_match_case_insensitively() {
         let mut ctx = LiftContext::new("6502");

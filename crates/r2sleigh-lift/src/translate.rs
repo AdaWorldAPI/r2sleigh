@@ -27,9 +27,7 @@ pub trait PcodeSource {
     fn space_from_index(&self, idx: u64) -> Option<SpaceId>;
 
     /// Width of an address in this architecture's default code space, if known.
-    ///
-    /// Defaulted to `None` so a source that cannot answer keeps today's
-    /// behaviour exactly; see [`cf_target`] for why anything asks.
+    /// Defaults to `None`, which keeps behaviour unchanged; see [`cf_target`].
     fn addr_size(&self) -> Option<u32> {
         None
     }
@@ -154,35 +152,8 @@ pub fn translate_cbranch<S: PcodeSource>(source: &S) -> Result<R2ILOp> {
     Ok(R2ILOp::CBranch { target, cond })
 }
 
-/// Require a CONTROL-FLOW target operand, normalised to the address width.
-///
-/// # Why this exists, and why it is not `require_input`
-///
-/// A branch target varnode in an address space carries its destination in the
-/// OFFSET. Its `size` is whatever the SLEIGH operand constructor happened to
-/// export, and for a constructor that doubles as a data operand that is the
-/// DATA width, not the address width.
-///
-/// The 6502 is the clear case (`6502.slaspec:120`):
-///
-/// ```text
-/// ADDR16: imm16  is imm16  { export *:1 imm16; }
-/// ```
-///
-/// `ADDR16` serves both `LDA ADDR16` — where `*:1` is right, one byte of an
-/// 8-bit machine's RAM — and `goto ADDR16`, where SLEIGH branches to the
-/// varnode's ADDRESS and the size is residue. So the target arrives 1 byte
-/// wide in a 2-byte address space, and `r2il`'s
-/// `op.controlflow.target_width_mismatch` rejects it.
-///
-/// **No information is discarded by normalising.** The address lives in the
-/// offset, which is untouched; the size on a control-flow target was never
-/// meaningful for the branch. Correcting it here lets r2il keep a genuinely
-/// useful invariant — *a branch target's size IS the address width* — instead
-/// of relaxing the rule and leaving every consumer to wonder.
-///
-/// Const-space targets are left alone: those are relative displacements, and
-/// r2il's validator deliberately exempts them.
+/// Require a control-flow target operand, normalised to the address width.
+/// See doc/adr-address-spaces.md, "Control-flow target width".
 pub fn cf_target<S: PcodeSource>(source: &S, idx: usize, name: &'static str) -> Result<Varnode> {
     let target = require_input(source, idx, name)?;
     match (target.space, source.addr_size()) {
@@ -1152,10 +1123,8 @@ mod cf_target_tests {
         assert_eq!(t.space, SpaceId::Ram);
     }
 
-    /// The half that stops this from being a blunt overwrite: a const-space
-    /// target is a relative displacement, not an address, and r2il's validator
-    /// deliberately exempts it. Widening one would corrupt a p-code-relative
-    /// branch.
+    /// A const-space target is a relative displacement, not an address; it is left alone.
+    /// See doc/adr-address-spaces.md, "Control-flow target width".
     #[test]
     fn a_const_target_is_left_alone() {
         let src = Src {

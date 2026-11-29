@@ -1,43 +1,4 @@
-//! PROBE-CALLOTHER-WIN32 — the OS-boundary census.
-//!
-//! # The question
-//!
-//! The "dowry" thesis says a 40-year-old business binary can be lowered to
-//! R2IL and its logic thereby OWNED as addressable rows. The standing
-//! objection is that p-code lifts the ISA but not the operating system: a
-//! Win32 binary's real behaviour partly IS the OS.
-//!
-//! This measures the ratio instead of arguing about it.
-//!
-//! # The distinction this probe exists to make
-//!
-//! Two DIFFERENT populations are routinely conflated (I conflated them
-//! myself before measuring):
-//!
-//! 1. **`CALLOTHER`** — an instruction SLEIGH has no p-code semantics for
-//!    (`cpuid`, `rdtsc`, most SIMD, `syscall`). This is *machine* opacity:
-//!    the lifter decoded the instruction but cannot say what it MEANS.
-//!    Nothing downstream can execute it.
-//!
-//! 2. **Imported calls** — an ordinary `CALL` through the IAT to
-//!    `kernel32!CreateFileA`. p-code lifts this PERFECTLY; the op is a
-//!    normal `Call`. What escapes is not the semantics of the call site but
-//!    the *callee's body*, which is not in this binary at all.
-//!
-//! Both are "logic we did not capture", but they have opposite remedies —
-//! (1) needs a p-code semantic for the instruction, (2) needs a model of
-//! the API. Reporting one number for both would be the measurement error.
-//!
-//! # Honest limits, stated up front
-//!
-//! - **Linear sweep.** x86-64 is variable-length and `.text` contains data,
-//!   padding and jump tables, so a linear sweep decodes some garbage. The
-//!   probe reports decode failures rather than hiding them; treat the op
-//!   counts as an upper-bound-shaped estimate, not a recursive-descent CFG.
-//! - **The CRT is included**, deliberately. When you lift someone's binary
-//!   you do not get to exclude the runtime — it is part of what you bought.
-//!   The probe reports the whole-`.text` figure and says so.
-//!
+//! PROBE-CALLOTHER-WIN32: OS-boundary census; see doc/adr-win32-census.md.
 //! Run: `cargo run -p r2sleigh-lift --features x86 --example win32_census -- <path.exe>`
 
 use std::collections::BTreeMap;
@@ -46,9 +7,8 @@ use r2il::{OpColumns, OpTag, R2ILOp, SpaceId};
 use r2sleigh_lift::Disassembler;
 use sleigh_config::processor_x86::{PSPEC_X86_64, SLA_X86_64};
 
-/// Minimum window `Disassembler::lift` requires; padded so a decode near the
-/// end of `.text` cannot fail for want of bytes rather than for want of a
-/// valid instruction.
+/// Minimum window `Disassembler::lift` requires, padded so a decode near the end of `.text`
+/// cannot fail for want of bytes.
 const LIFT_WINDOW: usize = 16;
 
 fn rd_u16(b: &[u8], o: usize) -> u16 {
@@ -155,29 +115,15 @@ struct Census {
     dumped: u32,
 }
 
-/// Resolve `call qword ptr [rip+disp]`.
-///
-/// On x86-64 a Win32 API call is NOT a direct `CALL` to the IAT — it is an
-/// indirect call through it, which SLEIGH lifts as a `Load` from a constant
-/// RAM address followed by `CallInd` on the loaded temporary. A classifier
-/// that only inspects `Call` targets therefore reports ZERO imported calls on
-/// a binary full of them. That false negative is why this function exists:
-/// the first measurement said `-> IAT 0` and the apparatus, not the binary,
-/// was the reason.
-///
-/// Returns the IAT address the callee was loaded from, if any.
+/// Resolve `call qword ptr [rip+disp]`: an indirect call through the IAT, not a direct `CALL`.
+/// See doc/adr-win32-census.md, "Indirect IAT calls".
 fn indirect_target_slot(ops: &[R2ILOp], idx: usize, iat: (u64, u64)) -> Option<u64> {
     let want = match &ops[idx] {
         R2ILOp::CallInd { target } => target,
         _ => return None,
     };
-    // Walk backwards for the op that produced this temporary.
-    //
-    // MEASURED (not assumed — see the module docs): SLEIGH lifts
-    // `call qword ptr [rip+disp]` as a `Copy` whose SOURCE is a `Ram`-space
-    // varnode holding the already-folded absolute address, NOT as a `Load`.
-    // Both shapes are accepted: `Copy`-from-Ram is what x86-64 produces here,
-    // `Load` is kept for lifts that model the fetch explicitly.
+    // Walk backwards for the op that produced this temporary (a `Copy` from Ram, or a `Load`).
+    // See doc/adr-win32-census.md, "Indirect IAT calls".
     for prev in ops[..idx].iter().rev() {
         let (dst, addr) = match prev {
             R2ILOp::Copy { dst, src } if src.space == SpaceId::Ram => (dst, src.offset),
@@ -255,10 +201,8 @@ fn main() {
     buf.extend(std::iter::repeat_n(0u8, LIFT_WINDOW));
 
     let mut c = Census::default();
-    // Columnar projection built alongside the AoS scan, purely so the two
-    // can be compared on REAL data. See the equivalence check after the
-    // sweep — synthetic streams cannot falsify a projection the way 12 000
-    // ops of actual x86-64 can.
+    // Columnar projection built alongside the AoS scan, to compare both on real data.
+    // See doc/adr-win32-census.md, "Columnar equivalence".
     let mut cols = OpColumns::default();
     let mut off = 0usize;
     while off < len {
@@ -386,27 +330,16 @@ fn main() {
     );
 
     let captured = c.ops_total - c.callother_total;
-    // ── columnar equivalence, on the real stream ─────────────────────────
-    //
-    // The SoA projection exists so scans can be vectorized later. It is only
-    // worth anything if it answers IDENTICALLY to the AoS scan — and the
-    // place that gets proven is here, on a real binary, not on a five-op
-    // fixture. A projection that silently disagreed would be worse than no
-    // projection: every consumer would inherit the discrepancy.
+    // Columnar equivalence on the real stream: the projection must answer as the AoS scan does.
+    // See doc/adr-win32-census.md, "Columnar equivalence".
     assert_eq!(
         cols.len() as u64,
         c.ops_total,
         "columns must carry exactly one entry per op"
     );
 
-    // Optional column dump, for the SIMD-crossover probe (default off).
-    //
-    // `r2il` deliberately has no `ndarray` dependency (see `columns.rs`), so
-    // the question "does vectorizing these scans pay?" can only be answered
-    // by a CONSUMER that holds one. This writes the three columns in a flat
-    // LE form so such a consumer can measure against the real lift instead
-    // of a synthetic stream. Format: u64 n, then n*u8 tag, n*u8 space,
-    // n*u64 offset.
+    // Optional column dump (default off) for the SIMD-crossover probe; format in the ADR.
+    // See doc/adr-win32-census.md, "Column dump".
     if let Ok(path) = std::env::var("WIN32_CENSUS_COLUMNS_OUT") {
         let n = cols.len();
         let mut buf = Vec::with_capacity(8 + n * 10);
@@ -455,7 +388,5 @@ fn main() {
     println!("  (this is MACHINE capture, NOT semantic capture — see population 2)");
 }
 
-// ── debug arm ────────────────────────────────────────────────────────────
-// Set WIN32_CENSUS_DUMP=1 to print the ops of every block containing an
-// indirect control transfer. Kept because the first two classifier versions
-// were BOTH wrong and only reading the real lift settled it.
+// Debug arm: WIN32_CENSUS_DUMP=1 prints the ops of every block with an indirect transfer.
+// See doc/adr-win32-census.md, "Debug arm".
