@@ -30,7 +30,7 @@ mips = [
     "sleigh-config/sla-mips64le",
 ]
 riscv = ["sleigh-config/sla-riscv-ilp32d", "sleigh-config/sla-riscv-lp64d"]
-m6502 = ["sleigh-config/sla-6502", "sleigh-config/sla-65c02"]
+m6502 = ["sleigh-config/sla-6502", "sleigh-config/sla-65c02", "sleigh-config/sla-6510"]
 
 [lints]
 workspace = true

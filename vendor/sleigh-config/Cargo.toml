@@ -27,6 +27,7 @@ sleigh-compiler = { version = "2.0" }
 # features choose which are compiled and embedded (vendor/README.md).
 sla-6502 = []
 sla-65c02 = []
+sla-6510 = []
 sla-AARCH64 = []
 sla-AARCH64BE = []
 sla-AARCH64_AppleSilicon = []
