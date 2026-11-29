@@ -222,13 +222,29 @@ fn brk_pushes_the_address_past_its_padding_byte() {
         let mut state = machine(&disasm, &[(0xfffe, 0x00), (0xffff, 0x80)]);
         set(&disasm, &mut state, "SP", 0x01ff);
         set(&disasm, &mut state, "D", 1);
-        let flow = exec(&disasm, &mut state, &[0x00], 0x0201);
+        let mut window = vec![0x00, 0xea];
+        window.resize(16, 0xea);
+        // The signature byte after the opcode is part of the instruction.
+        assert_eq!(disasm.lift(&window, 0x0201).expect("lift").size, 2);
+        let flow = exec(&disasm, &mut state, &[0x00, 0xea], 0x0201);
         assert_eq!(transfer_to(flow), 0x8000);
         assert_eq!(byte(&mut state, 0x01ff), 0x02);
         assert_eq!(byte(&mut state, 0x01fe), 0x03);
         assert_eq!(byte(&mut state, 0x01fd) & 0x08, 0x08, "D as pushed");
         // The 65C02 clears D on entry to the handler; the NMOS part leaves it.
         assert_eq!(read(&disasm, &state, "D"), decimal);
+    }
+}
+
+#[test]
+fn php_always_pushes_bit_4_set() {
+    // PHP; PLA with every flag clear: the CPU pushes $30 (bits 5 and 4), whatever B holds.
+    for disasm in [nmos(), cmos()] {
+        let mut state = machine(&disasm, &[]);
+        set(&disasm, &mut state, "SP", 0x01ff);
+        exec(&disasm, &mut state, &[0x08], 0x0200);
+        exec(&disasm, &mut state, &[0x68], 0x0201);
+        assert_eq!(read(&disasm, &state, "A"), 0x30);
     }
 }
 

@@ -59,7 +59,8 @@ macro pushSR() {
 	local ccr:1 = 0xff;
 	ccr[7,1] = N;
 	ccr[6,1] = V;
-	ccr[4,1] = B;
+	# Bit 4 is not a register: PHP and BRK, the only callers, push it set.
+	ccr[4,1] = 1;
 	ccr[3,1] = D;
 	ccr[2,1] = I;
 	ccr[1,1] = Z;
@@ -270,10 +271,10 @@ ADDRI:  (imm16)   is imm16    { lo:2 = imm16; hi:2 = (lo & 0xff00) | ((lo + 1) &
 	if (N == 0) goto REL;
 }
 
-:BRK   is op=0x00
+:BRK "#"imm8  is op=0x00; imm8
 {
-	# BRK is followed by a padding byte; the CPU pushes the address after it.
-	local ret:2 = inst_next + 1;
+	# The signature byte is part of BRK; RTI returns past it.
+	local ret:2 = inst_next;
 	push16(ret);
 	B = 1;
 	pushSR();

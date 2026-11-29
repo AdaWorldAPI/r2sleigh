@@ -300,29 +300,24 @@ Both flag computations are wrong for a real 6502: the carry-out ignores
 the incoming carry, and the signed-overflow flag is set to the unsigned
 carry flag (they differ — `0x50 + 0x50` gives `V=1, C=0`).
 
-This is **not** a defect in `r2conc`, and the probe does not paper over
-it. Three consequences, all pinned:
+This was **not** a defect in `r2conc`, and the probe did not paper over
+it. Until the fix, three consequences were pinned:
 
-- `the_probe_detects_the_ghidra_adc_divergence` deliberately drives
-  the buggy path with synthetic inputs and asserts the two sides
-  **DISAGREE**. That is this file's can-it-fire half: without it, "the
-  tests pass" would carry no information about whether the harness can
-  detect a difference at all.
-- **The first real run corrected a prediction made in this very file.**
-  Before running, the recorded expectation was that the multiply
-  routine could not be affected by the defect, since it `CLC`s before
-  every `ADC` and never *reads* `V`. Both premises hold — but the
-  conclusion did not: `ADC` still *writes* `V`, so on `255 x 255` the
-  two sides agree on every field and the full product `0xFE01`, while
-  Ghidra leaves `V=1` and a real 6502 leaves `V=0`. The probe found the
-  defect in a real routine, not just in a synthetic probe of it.
-- Consequently `V` is excluded from the headline comparison — but
-  never silently. `Snapshot::without_v` states why, and
+- `the_probe_detects_the_ghidra_adc_divergence` drove the buggy path
+  with synthetic inputs and asserted that the two sides disagreed.
+- The first real run corrected a prediction in this file. The multiply
+  routine `CLC`s before every `ADC` and never reads `V`, so it was
+  expected to be unaffected. `ADC` still writes `V`, though: on
+  `255 x 255` both sides computed `0xFE01`, but Ghidra left `V=1` where a
+  real 6502 leaves `V=0`.
+- So `V` was excluded from the headline comparison through
+  `Snapshot::without_v`, and
   `the_ghidra_adc_defect_is_observable_in_the_routines_residual_v_flag`
-  asserts two-sided that `V` really does diverge on some pairs and
-  really does agree on others, so the exclusion cannot degrade into a
-  blanket "ignore that field". The computed product is compared in full
-  on every pair regardless.
+  asserted that `V` diverged on some pairs and agreed on others.
+
+All three are gone. The headline test compares `V`, and
+`the_lifted_adc_matches_the_6502_on_carry_in_and_overflow` replaces the
+divergence test with the same two cases asserted as agreement.
 
 ## Deliberate scope limits
 
@@ -362,13 +357,13 @@ Each disable was verified red-then-green before commit.
   naming the real space.
 - D4: disable = resolve the register file by the wrong name (A/X swapped); observed red = 3 tests
   red; proves the by-name `ArchSpec` lookup is load-bearing.
-- D5: disable = oracle's `ADC` recomputed the way Ghidra does (`V := C`); observed red = 3 tests
+- D5 (historical, from before the ADC fix): disable = oracle's `ADC` recomputed the way Ghidra does (`V := C`); observed red = 3 tests
   red **including the published ADC truth table**; the oracle's independence is what makes the
   divergence tests mean anything.
-- D6: disable = remove the `CLC` from the routine (`0x18` to `NOP`); observed red = 4 tests red;
+- D6 (historical; the immunity test it reddened is gone): disable = remove the `CLC` from the routine (`0x18` to `NOP`); observed red = 4 tests red;
   the carry-in stops being 0 and the immunity claim correctly fails.
-- D7: disable = `without_v()` stops excluding `V`; observed red = 1 test red; proves the exclusion
-  is doing real work rather than hiding nothing.
+- D7 (historical, from before the ADC fix): disable = `without_v()` stops excluding `V`; observed
+  red = 1 test red. The exclusion and this test are gone.
 
 ## Test fixture
 
@@ -421,21 +416,6 @@ The test constants:
   SLEIGH byte-registers, so comparing booleans bridges two genuinely
   different representations instead of assuming a shared layout.
 
-- `Snapshot::without_v`:
-
-  Everything except the overflow flag.
-
-  `V` is excluded from the headline comparison for one measured
-  reason, not for convenience: Ghidra's 6502 spec ends `ADC` with
-  `Copy { dst: V, src: C }`, so its `V` is the unsigned carry rather
-  than signed overflow. That is a defect in the spec, and excluding
-  the field here would be weakening the test if it were done
-  silently — so it is not silent:
-  `the_ghidra_adc_defect_is_observable_in_the_routines_residual_v_flag`
-  asserts, two-sided, that `V` really does diverge on some operand
-  pairs and really does agree on others. Every other field is
-  compared in full.
-
 - `pre_lift`:
 
   Pre-lift every instruction of `code`, keyed by machine address.
@@ -474,37 +454,14 @@ The test constants:
   registers, carry/zero/negative, and all three zero-page cells — for
   operand pairs including ones whose product exceeds 255.
 
-  `V` is excluded and separately accounted for; see `Snapshot::without_v`.
+  `V` is compared too, since the vendored spec computes it as the CPU does.
 
 - `PAIRS`:
 
   The operand pairs both parity tests sweep. `255 x 255` is the pair that
-  first exposed the residual-`V` divergence below; `(0, 200)` and
+  first exposed the residual-`V` divergence (see "A Ghidra 6502 spec defect"); `(0, 200)` and
   `(200, 0)` are the degenerate ends; the rest straddle the 255 boundary
   so the high byte is genuinely exercised.
-
-- `the_ghidra_adc_defect_is_observable_in_the_routines_residual_v_flag`:
-
-  **A finding this probe produced, and the reason it earns its keep.**
-
-  Before it ran, the prediction recorded in this file was that the
-  multiply routine could not be affected by Ghidra's `ADC` defect,
-  because it `CLC`s before every `ADC` (so the carry-in is always 0 and
-  the two carry-out formulas coincide) and never *reads* `V`. The first
-  two premises are true and still pinned by
-  `the_multiply_routines_computed_result_cannot_be_affected_by_the_adc_defect`.
-  The conclusion was wrong: `ADC` still *writes* `V`, so the defect is
-  observable in the routine's residual flag state even though it cannot
-  reach the computed product.
-
-  Measured, on `255 x 255`: both sides compute `0xFE01` (= 65025) and
-  agree on every other field; Ghidra leaves `V=1`, a real 6502 leaves
-  `V=0`.
-
-  Two-sided by construction: at least one pair must diverge (or the
-  exclusion in `Snapshot::without_v` would be hiding nothing and should
-  be deleted) and at least one must agree (or `V` would be uniformly
-  different, which is a different claim than the one made here).
 
 - `multiply_matches_arithmetic_truth_not_merely_the_other_side`:
 
@@ -512,34 +469,12 @@ The test constants:
   The `> 255` pairs are load-bearing — an executor that drops the high
   byte passes `7 x 13` and fails here.
 
-- `the_probe_detects_the_ghidra_adc_divergence`:
+- `the_lifted_adc_matches_the_6502_on_carry_in_and_overflow`:
 
-  **The can-it-fire half.** Ghidra's 6502 `ADC` computes its carry-out
-  ignoring the carry-in, and sets `V := C`. Both are wrong for a real
-  6502, so on inputs that reach those paths the two sides MUST disagree —
-  and this asserts they do. Without this test, the green above would say
-  nothing about whether the harness can detect a difference at all.
-
-- its Case 1:
-
-  Case 1 — carry-out. A=0xFF, M=0x00, C_in=1.
-  Real 6502: 0xFF + 0x00 + 1 = 0x100 => A=0x00, C=1.
-  Ghidra:    C := carry(0xFF, 0x00) = 0, then A = 0xFF + 1 = 0x00.
-
-- its Case 2:
-
-  Case 2 — signed overflow. A=0x50, M=0x50, C_in=0.
-  Real 6502: 0x50 + 0x50 = 0xA0, V=1 (two positives, negative result).
-  Ghidra:    V := C = 0.
-
-- `the_multiply_routines_computed_result_cannot_be_affected_by_the_adc_defect`:
-
-  Why the routine's COMPUTED RESULT is immune to the `ADC` defect, even
-  though its residual `V` flag is not (see above): it `CLC`s before every
-  `ADC`, so the carry-in is always 0 and Ghidra's carry-out formula
-  coincides with the real one; and it never branches on overflow, so the
-  wrong `V` can never steer it. Proven from the bytes rather than
-  asserted in prose.
+  The lifted `ADC` agrees with the oracle on the two cases the old spec
+  got wrong. Case 1, carry-out: A=0xFF, M=0x00, C_in=1 gives A=0x00, C=1.
+  Case 2, signed overflow: A=0x50, M=0x50, C_in=0 gives A=0xA0, V=1, C=0.
+  Before the fix the old spec gave C=0 in case 1 and V=0 in case 2.
 
 - `sixty_five_oh_two_memory_lifts_to_ram_not_to_a_custom_space`:
 
