@@ -37,17 +37,24 @@ This crate is the executor the descriptor implies:
 
 ## Semantics anchor
 
-Where an op's edge behaviour has more than one defensible reading, this
-crate matches `r2sym` (the fork's own executor), so the two can be run
-differentially: `IntCarry` is the carry-out (`(a + b) mod 2^w <u a`),
-shifts of `>= width` produce 0 (arithmetic right: sign fill),
-`Subpiece.offset` counts **bytes**, comparisons and booleans write 0/1.
+Every value operation (everything `r2il::eval::Operation::of` names: the
+integer and boolean operations, `Copy`, the extensions, `Piece`, `Subpiece`,
+`PopCount`, `Lzcount`, `PtrAdd`, `PtrSub`, `Select`, `Insert`) is computed by
+`r2il::eval::apply`. `SlabState::step` reads the operands from its slabs, calls
+`apply` and writes the result back. It holds no arithmetic of its own, so
+r2conc and the evaluator cannot disagree on an edge case.
 
-At `Subpiece` in `step`:
+What r2conc still decides itself:
 
-r2sym anchor: offset counts BYTES; at/past the source width
-r2sym yields Unknown — the concrete reading of "unknown" is a
-refusal, not a zero.
+- Its slab storage, loads and stores, and control flow.
+- Its refusals. A zero divisor is `DivByZero`. A `Subpiece` offset at or past
+  the source width is `SubpieceOutOfRange`. A result wider than 8 bytes is
+  `WidthTooWide`. Anything else `apply` refuses is `NoValue(Stop)`. That
+  includes a p-code boolean that is neither 0 nor 1, which r2conc used to read
+  as true.
+
+*Changed 2026-11-29 (r2sleigh #18 review): r2conc used to carry its own copy
+of these semantics, kept in line with `r2sym` by hand.*
 
 ## Control flow
 

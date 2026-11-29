@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+use r2il::eval::{Operation, Stop, Word, apply};
 use r2il::{R2ILOp, SpaceId, Varnode};
 
 /// Errors a concrete step can produce. Every variant is a refusal, never a
@@ -51,6 +52,10 @@ pub enum ConcError {
     /// See doc/adr-r2conc.md, "Constant-space branch targets".
     #[error("branch target in Const space: a p-code-relative branch, not an address")]
     PcodeRelativeBranch,
+    /// `r2il::eval::apply` gives the operation no value at these operands: a p-code boolean that
+    /// is neither 0 nor 1, a signed quotient that does not fit, or operands of the wrong width.
+    #[error("p-code gives no value here: {0:?}")]
+    NoValue(Stop),
     /// The op is outside the concrete subset. Loud by design.
     #[error("op outside the concrete subset: {0}")]
     Unsupported(&'static str),
@@ -86,17 +91,6 @@ const fn mask(v: u64, size: u32) -> u64 {
         v
     } else {
         v & ((1u64 << (8 * size)) - 1)
-    }
-}
-
-/// Sign-extend the low `size` bytes of `v` to i64.
-#[inline]
-const fn sext(v: u64, size: u32) -> i64 {
-    let bits = 8 * size;
-    if bits >= 64 {
-        v as i64
-    } else {
-        ((v << (64 - bits)) as i64) >> (64 - bits)
     }
 }
 
@@ -202,6 +196,43 @@ impl<'a> SlabState<'a> {
         Ok(target.offset)
     }
 
+    /// Computes a value operation with `r2il::eval::apply` and writes it to `dst`.
+    fn value(
+        &mut self,
+        op: &R2ILOp,
+        operation: Operation,
+        dst: &Varnode,
+        operands: &[&Varnode],
+    ) -> Result<Control, ConcError> {
+        if let R2ILOp::Subpiece { src, offset, .. } = op
+            && *offset >= src.size
+        {
+            return Err(ConcError::SubpieceOutOfRange {
+                offset: *offset,
+                size: src.size,
+            });
+        }
+        let divides = matches!(
+            op,
+            R2ILOp::IntDiv { .. }
+                | R2ILOp::IntSDiv { .. }
+                | R2ILOp::IntRem { .. }
+                | R2ILOp::IntSRem { .. }
+        );
+        let mut words = Vec::with_capacity(operands.len());
+        for (index, operand) in operands.iter().enumerate() {
+            let bits = self.read(operand)?;
+            if divides && index == 1 && bits == 0 {
+                return Err(ConcError::DivByZero);
+            }
+            words.push(Word::new(u128::from(bits), operand.size).map_err(ConcError::NoValue)?);
+        }
+        let value = apply(operation, &words, dst.size).map_err(ConcError::NoValue)?;
+        let value = u64::try_from(value).map_err(|_| ConcError::WidthTooWide(dst.size))?;
+        self.write(dst, value)?;
+        Ok(Control::Next)
+    }
+
     /// Execute one op. Sequencing is the caller's; see [`Control`].
     #[expect(
         clippy::too_many_lines,
@@ -209,29 +240,12 @@ impl<'a> SlabState<'a> {
     )]
     pub fn step(&mut self, op: &R2ILOp) -> Result<Control, ConcError> {
         use R2ILOp as Op;
-        // Binary helper: read both, compute at the A-operand's width,
-        // write masked to dst's width.
-        macro_rules! bin {
-            ($dst:expr, $a:expr, $b:expr, |$x:ident, $y:ident, $w:ident| $e:expr) => {{
-                let $x = self.read($a)?;
-                let $y = self.read($b)?;
-                let $w = $a.size;
-                let r: u64 = $e;
-                self.write($dst, mask(r, $dst.size))?;
-                Ok(Control::Next)
-            }};
-        }
-        macro_rules! un {
-            ($dst:expr, $src:expr, |$x:ident, $w:ident| $e:expr) => {{
-                let $x = self.read($src)?;
-                let $w = $src.size;
-                let r: u64 = $e;
-                self.write($dst, mask(r, $dst.size))?;
-                Ok(Control::Next)
-            }};
+        // Every value operation computes through the evaluator, so the two cannot disagree.
+        // See doc/adr-r2conc.md, "Semantics anchor".
+        if let Some((operation, dst, operands)) = Operation::of(op) {
+            return self.value(op, operation, dst, &operands);
         }
         match op {
-            Op::Copy { dst, src } => un!(dst, src, |x, _w| x),
             Op::Load { dst, space, addr } => {
                 let at = self.deref(*space, addr, dst.size)?;
                 let v = self.read(&at)?;
@@ -243,138 +257,6 @@ impl<'a> SlabState<'a> {
                 let at = self.deref(*space, addr, val.size)?;
                 self.write(&at, v)?;
                 Ok(Control::Next)
-            }
-
-            Op::IntAdd { dst, a, b } => bin!(dst, a, b, |x, y, w| mask(x.wrapping_add(y), w)),
-            Op::IntSub { dst, a, b } => bin!(dst, a, b, |x, y, w| mask(x.wrapping_sub(y), w)),
-            Op::IntMult { dst, a, b } => bin!(dst, a, b, |x, y, w| mask(x.wrapping_mul(y), w)),
-            Op::IntDiv { dst, a, b } => {
-                let (x, y) = (self.read(a)?, self.read(b)?);
-                if y == 0 {
-                    return Err(ConcError::DivByZero);
-                }
-                self.write(dst, mask(x / y, dst.size))?;
-                Ok(Control::Next)
-            }
-            Op::IntSDiv { dst, a, b } => {
-                let (x, y) = (sext(self.read(a)?, a.size), sext(self.read(b)?, b.size));
-                if y == 0 {
-                    return Err(ConcError::DivByZero);
-                }
-                self.write(dst, mask(x.wrapping_div(y) as u64, dst.size))?;
-                Ok(Control::Next)
-            }
-            Op::IntRem { dst, a, b } => {
-                let (x, y) = (self.read(a)?, self.read(b)?);
-                if y == 0 {
-                    return Err(ConcError::DivByZero);
-                }
-                self.write(dst, mask(x % y, dst.size))?;
-                Ok(Control::Next)
-            }
-            Op::IntSRem { dst, a, b } => {
-                let (x, y) = (sext(self.read(a)?, a.size), sext(self.read(b)?, b.size));
-                if y == 0 {
-                    return Err(ConcError::DivByZero);
-                }
-                self.write(dst, mask(x.wrapping_rem(y) as u64, dst.size))?;
-                Ok(Control::Next)
-            }
-            Op::IntNegate { dst, src } => un!(dst, src, |x, w| mask(x.wrapping_neg(), w)),
-            // r2sym anchor: carry-out == ((a + b) mod 2^w) <u a.
-            Op::IntCarry { dst, a, b } => {
-                bin!(dst, a, b, |x, y, w| u64::from(
-                    mask(x.wrapping_add(y), w) < x
-                ))
-            }
-            Op::IntSCarry { dst, a, b } => bin!(dst, a, b, |x, y, w| {
-                let (sx, sy) = (sext(x, w), sext(y, w));
-                let sum = sext(mask(sx.wrapping_add(sy) as u64, w), w);
-                u64::from((sx < 0) == (sy < 0) && (sum < 0) != (sx < 0))
-            }),
-            Op::IntSBorrow { dst, a, b } => bin!(dst, a, b, |x, y, w| {
-                let (sx, sy) = (sext(x, w), sext(y, w));
-                let diff = sext(mask(sx.wrapping_sub(sy) as u64, w), w);
-                u64::from((sx < 0) != (sy < 0) && (diff < 0) != (sx < 0))
-            }),
-
-            Op::IntAnd { dst, a, b } => bin!(dst, a, b, |x, y, _w| x & y),
-            Op::IntOr { dst, a, b } => bin!(dst, a, b, |x, y, _w| x | y),
-            Op::IntXor { dst, a, b } => bin!(dst, a, b, |x, y, _w| x ^ y),
-            Op::IntNot { dst, src } => un!(dst, src, |x, w| mask(!x, w)),
-
-            // r2sym anchor (Z3 bvshl/bvlshr/bvashr): shift >= width gives
-            // 0 for shl/lshr, sign fill for ashr.
-            Op::IntLeft { dst, a, b } => bin!(dst, a, b, |x, y, w| {
-                if y >= u64::from(8 * w) {
-                    0
-                } else {
-                    mask(x << y, w)
-                }
-            }),
-            Op::IntRight { dst, a, b } => bin!(dst, a, b, |x, y, w| {
-                if y >= u64::from(8 * w) {
-                    0
-                } else {
-                    mask(x, w) >> y
-                }
-            }),
-            Op::IntSRight { dst, a, b } => bin!(dst, a, b, |x, y, w| {
-                let sx = sext(x, w);
-                let sh = y.min(u64::from(8 * w) - 1);
-                mask((sx >> sh) as u64, w)
-            }),
-
-            Op::IntEqual { dst, a, b } => {
-                bin!(dst, a, b, |x, y, w| u64::from(mask(x, w) == mask(y, w)))
-            }
-            Op::IntNotEqual { dst, a, b } => {
-                bin!(dst, a, b, |x, y, w| u64::from(mask(x, w) != mask(y, w)))
-            }
-            Op::IntLess { dst, a, b } => {
-                bin!(dst, a, b, |x, y, w| u64::from(mask(x, w) < mask(y, w)))
-            }
-            Op::IntSLess { dst, a, b } => {
-                bin!(dst, a, b, |x, y, w| u64::from(sext(x, w) < sext(y, w)))
-            }
-            Op::IntLessEqual { dst, a, b } => {
-                bin!(dst, a, b, |x, y, w| u64::from(mask(x, w) <= mask(y, w)))
-            }
-            Op::IntSLessEqual { dst, a, b } => {
-                bin!(dst, a, b, |x, y, w| u64::from(sext(x, w) <= sext(y, w)))
-            }
-
-            Op::IntZExt { dst, src } => un!(dst, src, |x, _w| x),
-            Op::IntSExt { dst, src } => un!(dst, src, |x, w| sext(x, w) as u64),
-
-            Op::BoolNot { dst, src } => un!(dst, src, |x, _w| u64::from(x == 0)),
-            Op::BoolAnd { dst, a, b } => bin!(dst, a, b, |x, y, _w| u64::from(x != 0 && y != 0)),
-            Op::BoolOr { dst, a, b } => bin!(dst, a, b, |x, y, _w| u64::from(x != 0 || y != 0)),
-            Op::BoolXor { dst, a, b } => {
-                bin!(dst, a, b, |x, y, _w| u64::from((x != 0) != (y != 0)))
-            }
-
-            Op::Piece { dst, hi, lo } => {
-                let (h, l) = (self.read(hi)?, self.read(lo)?);
-                self.write(dst, mask((h << (8 * lo.size)) | l, dst.size))?;
-                Ok(Control::Next)
-            }
-            // r2sym anchor: offset counts BYTES; at or past the source width is a refusal, not 0.
-            // See doc/adr-r2conc.md, "Semantics anchor".
-            Op::Subpiece { dst, src, offset } => {
-                if *offset >= src.size {
-                    return Err(ConcError::SubpieceOutOfRange {
-                        offset: *offset,
-                        size: src.size,
-                    });
-                }
-                let v = self.read(src)?;
-                self.write(dst, mask(v >> (8 * offset), dst.size))?;
-                Ok(Control::Next)
-            }
-            Op::PopCount { dst, src } => un!(dst, src, |x, _w| u64::from(x.count_ones())),
-            Op::Lzcount { dst, src } => {
-                un!(dst, src, |x, w| u64::from(x.leading_zeros() - (64 - 8 * w)))
             }
 
             // Direct transfer: the target's OFFSET is the address, no load; Const space is refused.
@@ -395,21 +277,6 @@ impl<'a> SlabState<'a> {
 
             Op::Nop => Ok(Control::Next),
 
-            Op::Select {
-                dst,
-                cond,
-                if_true,
-                if_false,
-            } => {
-                let picked = if self.read(cond)? != 0 {
-                    if_true
-                } else {
-                    if_false
-                };
-                let v = self.read(picked)?;
-                self.write(dst, mask(v, dst.size))?;
-                Ok(Control::Next)
-            }
             Op::BlockTransfer(_) => Err(ConcError::Unsupported("BlockTransfer")),
             Op::Fence { .. } => Err(ConcError::Unsupported("Fence")),
             Op::LoadLinked { .. } => Err(ConcError::Unsupported("LoadLinked")),
@@ -444,13 +311,50 @@ impl<'a> SlabState<'a> {
             Op::Breakpoint => Err(ConcError::Unsupported("Breakpoint")),
             Op::Multiequal { .. } => Err(ConcError::Unsupported("Multiequal")),
             Op::Indirect { .. } => Err(ConcError::Unsupported("Indirect")),
-            Op::PtrAdd { .. } => Err(ConcError::Unsupported("PtrAdd")),
-            Op::PtrSub { .. } => Err(ConcError::Unsupported("PtrSub")),
             Op::SegmentOp { .. } => Err(ConcError::Unsupported("SegmentOp")),
             Op::New { .. } => Err(ConcError::Unsupported("New")),
             Op::Cast { .. } => Err(ConcError::Unsupported("Cast")),
             Op::Extract { .. } => Err(ConcError::Unsupported("Extract")),
-            Op::Insert { .. } => Err(ConcError::Unsupported("Insert")),
+            // `Operation::of` takes these above.
+            Op::Copy { .. }
+            | Op::IntAdd { .. }
+            | Op::IntSub { .. }
+            | Op::IntMult { .. }
+            | Op::IntDiv { .. }
+            | Op::IntSDiv { .. }
+            | Op::IntRem { .. }
+            | Op::IntSRem { .. }
+            | Op::IntNegate { .. }
+            | Op::IntCarry { .. }
+            | Op::IntSCarry { .. }
+            | Op::IntSBorrow { .. }
+            | Op::IntAnd { .. }
+            | Op::IntOr { .. }
+            | Op::IntXor { .. }
+            | Op::IntNot { .. }
+            | Op::IntLeft { .. }
+            | Op::IntRight { .. }
+            | Op::IntSRight { .. }
+            | Op::IntEqual { .. }
+            | Op::IntNotEqual { .. }
+            | Op::IntLess { .. }
+            | Op::IntSLess { .. }
+            | Op::IntLessEqual { .. }
+            | Op::IntSLessEqual { .. }
+            | Op::IntZExt { .. }
+            | Op::IntSExt { .. }
+            | Op::BoolNot { .. }
+            | Op::BoolAnd { .. }
+            | Op::BoolOr { .. }
+            | Op::BoolXor { .. }
+            | Op::Piece { .. }
+            | Op::Subpiece { .. }
+            | Op::PopCount { .. }
+            | Op::Lzcount { .. }
+            | Op::PtrAdd { .. }
+            | Op::PtrSub { .. }
+            | Op::Select { .. }
+            | Op::Insert { .. } => Err(ConcError::Unsupported("value operation")),
         }
     }
 }
@@ -851,6 +755,21 @@ mod tests {
 
     /// Every refusal is loud: OOB names the slab, floats and analysis ops
     /// are Unsupported — never silently skipped.
+    #[test]
+    fn a_boolean_that_is_neither_zero_nor_one_has_no_value() {
+        let mut r = [0u8; 4];
+        let mut m = [0u8; 4];
+        let mut st = SlabState::new(&mut r, &mut m, 2);
+        let and = |a| R2ILOp::BoolAnd {
+            dst: reg(0, 1),
+            a: konst(a, 1),
+            b: konst(1, 1),
+        };
+        assert_eq!(st.step(&and(1)), Ok(Control::Next));
+        assert_eq!(st.read(&reg(0, 1)), Ok(1));
+        assert_eq!(st.step(&and(2)), Err(ConcError::NoValue(Stop::Undefined)));
+    }
+
     #[test]
     fn refusals_are_loud_never_silent() {
         let mut r = [0u8; 4];
