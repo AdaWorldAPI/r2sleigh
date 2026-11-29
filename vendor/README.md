@@ -16,7 +16,7 @@ specifications do (ROADMAP D33). Each pin is in the table under Upstream pins.
 | AARCH64 | master `918acd744d` | the fork's #2 to #15; #16 and #17; `AtomicBegin`/`AtomicEnd` on the LSE atomics; `fcvtzu`'s full-width scale; CSSC's W forms; the hidden scratch marks; `AARCH64_apple.cspec`'s `<returnaddress>` x30, which Ghidra master omits (fork pull request owed) |
 | MIPS | master `918acd744d` | none |
 | RISCV | master `918acd744d` | none; `languages/old` (the deprecated variants) not vendored |
-| 6502 | not resynced: the text sleigh-config 1.0.1 vendors (fork `71551911`), `6502` and `65c02` | none |
+| 6502 | master `918acd744d`: the files sleigh-config 1.0.1 vendors (fork `71551911`) are byte-identical to it, `6502` and `65c02` | none |
 
 0verflowme/sleigh-config `ghidra-918-resync` (`028f390`, no pull request yet)
 holds exactly the five processors' vendored text on top of the fork's `main`.
@@ -198,6 +198,7 @@ are pinned where they are used.
 | ARM | `918acd744d` |
 | MIPS | `918acd744d` |
 | RISCV | `918acd744d` |
+| 6502 | `918acd744d` |
 | x86 | `918acd744d` |
 
 ## Drift budget

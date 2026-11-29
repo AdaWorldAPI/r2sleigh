@@ -152,8 +152,8 @@ pub fn translate_cbranch<S: PcodeSource>(source: &S) -> Result<R2ILOp> {
     Ok(R2ILOp::CBranch { target, cond })
 }
 
-/// Require a control-flow target operand, normalised to the address width.
-/// See doc/adr-address-spaces.md, "Control-flow target width".
+/// A direct control-flow target, widened to the address size; indirect targets are values
+/// and keep their width. See doc/adr-address-spaces.md, "Control-flow target width".
 pub fn cf_target<S: PcodeSource>(source: &S, idx: usize, name: &'static str) -> Result<Varnode> {
     let target = require_input(source, idx, name)?;
     match (target.space, source.addr_size()) {
